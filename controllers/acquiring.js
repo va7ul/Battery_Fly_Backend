@@ -1,4 +1,10 @@
-const { ctrlWrapper, HttpError, notifyNewOrder } = require('../helpers');
+const {
+    ctrlWrapper,
+    HttpError,
+    notifyNewOrder,
+    getSettings,
+    isPaymentEnabled,
+} = require('../helpers');
 const {
     acquiringPost,
     acquiringGet,
@@ -73,6 +79,14 @@ function canRetryPayment(order) {
 
 
 const createAcquiringOrder = async (req, res) => {
+    // ⚠️ ДО інкременту номера: відхилена спроба не має з'їдати номер із
+    // наскрізного лічильника. Спосіб міг бути вимкнений власником, поки
+    // клієнт заповнював форму, а фронт на Cloudflare викладається вручну й
+    // може відставати — тож рішення ухвалюється тут.
+    if (!isPaymentEnabled(await getSettings(), 'card_online')) {
+        throw HttpError(400, 'Цей спосіб оплати тимчасово недоступний');
+    }
+
     const number = await NumberOfOrders.findOne({});
     const numberOfOrder = number.numberOrder += 1;
 

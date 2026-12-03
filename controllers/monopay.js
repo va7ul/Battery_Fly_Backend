@@ -1,4 +1,10 @@
-const { ctrlWrapper, HttpError, notifyNewOrder } = require('../helpers');
+const {
+    ctrlWrapper,
+    HttpError,
+    notifyNewOrder,
+    getSettings,
+    isPaymentEnabled,
+} = require('../helpers');
 const { monopayPost, buildCreatePayload, buildOrderIdPayload, buildReturnPayload, verifyCallbackSignature } = require('../helpers/monopay');
 const { Order } = require('../models/order');
 const { attachContactToOrder } = require('../helpers/contacts');
@@ -14,6 +20,14 @@ function logMonopayError(context, error) {
 }
 
 const createMonopayOrder = async (req, res) => {
+    // ⚠️ ДО інкременту номера: відхилена спроба не має з'їдати номер із
+    // наскрізного лічильника. Спосіб міг бути вимкнений власником, поки
+    // клієнт заповнював форму, а фронт на Cloudflare викладається вручну й
+    // може відставати — тож рішення ухвалюється тут.
+    if (!isPaymentEnabled(await getSettings(), 'monopay_parts')) {
+        throw HttpError(400, 'Цей спосіб оплати тимчасово недоступний');
+    }
+
     const number = await NumberOfOrders.findOne({});
     const numberOfOrder = number.numberOrder += 1;
 
