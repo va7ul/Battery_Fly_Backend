@@ -125,6 +125,42 @@ const getCurrent = async (req, res) => {
 };
 
 
+// Фото товару-джерела при копіюванні.
+//
+// ⚠️ Навіщо окремий крок. resolveProductImages свідомо відкидає будь-який URL,
+// якого немає в САМОМУ товарі («URL з тіла запиту не має ставати способом
+// приписати товару чуже фото»). Для нового товару наявних фото нуль, тож при
+// копіюванні відкидалось би геть усе й створення падало б на «Потрібне
+// щонайменше одне фото».
+//
+// Сторож при цьому лишається: дозволяємо не довільні посилання, а рівно той
+// список, який уже належить існуючому товару з переданим артикулом. Саме це
+// копіювання й означає.
+//
+// ⚠️ Файли в Cloudinary НЕ дублюються — копія посилається на ті самі. Наслідок
+// відомий і прийнятний для чернетки: видалення спільного фото в одного товару
+// прибере його й в іншого, поки менеджер не замінить.
+async function фотоДжерела(copyOf) {
+  if (!copyOf) {
+    return [];
+  }
+
+  const code = Number(copyOf);
+
+  if (!Number.isFinite(code)) {
+    return [];
+  }
+
+  const [товар, збірка] = await Promise.all([
+    Product.findOne({ codeOfGood: code }).lean(),
+    ProductZbirky.findOne({ codeOfGood: code }).lean(),
+  ]);
+
+  const джерело = товар || збірка;
+
+  return Array.isArray(джерело && джерело.image) ? джерело.image : [];
+}
+
 const addProduct = async (req, res) => {
   console.log("addProduct")
     
@@ -145,9 +181,13 @@ const addProduct = async (req, res) => {
     throw HttpError(500, 'Internal server eror, write code in DB');
   }
   
-  // Для нового товару наявних фото немає, тож resolveProductImages просто
-  // завантажить files у тому порядку, який прислала адмінка.
-  const { image } = await resolveProductImages([], req.body, req.files)
+  // Для нового товару наявних фото немає — крім копіювання, де дозволеними
+  // вважаються фото товару-джерела (див. фотоДжерела).
+  const { image } = await resolveProductImages(
+    await фотоДжерела(req.body.copyOf),
+    req.body,
+    req.files
+  )
 
   if (!image || image.length === 0) {
     throw HttpError(400, 'Потрібне щонайменше одне фото товару');
@@ -248,7 +288,11 @@ const addProductZbirky = async (req, res) => {
   }
   
 
-    const { image } = await resolveProductImages([], req.body, req.files)
+    const { image } = await resolveProductImages(
+        await фотоДжерела(req.body.copyOf),
+        req.body,
+        req.files
+    )
 
     if (!image || image.length === 0) {
         throw HttpError(400, 'Потрібне щонайменше одне фото товару');
