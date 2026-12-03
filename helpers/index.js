@@ -8,6 +8,7 @@ const { notifyNewOrder, notifyNewFeedback } = require('./telegram');
 const orderStatus = require('./orderStatus');
 const settings = require('./settings');
 const messageTemplates = require('./messageTemplates');
+const paymentMethods = require('./paymentMethods');
 const { renderTemplate, PLACEHOLDERS } = require('./renderTemplate');
 
 module.exports = {
@@ -22,6 +23,7 @@ module.exports = {
   ...orderStatus,
   ...settings,
   ...messageTemplates,
+  ...paymentMethods,
   renderTemplate,
   PLACEHOLDERS
 };
