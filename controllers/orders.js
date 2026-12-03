@@ -1,4 +1,12 @@
-const { ctrlWrapper, HttpError, notifyNewOrder, calculatePrepayment, getSettings } = require('../helpers');
+const {
+  ctrlWrapper,
+  HttpError,
+  notifyNewOrder,
+  calculatePrepayment,
+  getSettings,
+  getPaymentMethods,
+  isPaymentEnabled,
+} = require('../helpers');
 
 const {PromoCode} = require('../models/promoCode')
 const { Order } = require('../models/order');
@@ -69,8 +77,27 @@ const getWarehouses = async (req, res) => {
     }
 };
 
+// Які способи оплати приймаємо зараз. ПУБЛІЧНА: її читає checkout клієнта,
+// щоб не пропонувати те, чого магазин не прийме.
+//
+// ⚠️ Віддає ЛИШЕ прапорці. Жодних реквізитів, ключів чи іншого вмісту
+// налаштувань тут бути не може — ручка без авторизації.
+const getPaymentMethodsPublic = async (req, res) => {
+    const settings = await getSettings();
+
+    res.status(200).json({ result: getPaymentMethods(settings) });
+};
+
 const addOrder = async (req, res) => {
     console.log("addOrder")
+
+    // ⚠️ ДО інкременту номера: відхилена спроба не має з'їдати номер із
+    // наскрізного лічильника. Спосіб міг бути вимкнений власником, поки
+    // клієнт заповнював форму, а фронт на Cloudflare викладається вручну й
+    // може відставати — тож рішення ухвалюється тут.
+    if (!isPaymentEnabled(await getSettings(), req.body.payment)) {
+        throw HttpError(400, 'Цей спосіб оплати тимчасово недоступний');
+    }
 
     const number = await NumberOfOrders.findOne({})
     const numberOfOrder = number.numberOrder +=1;
@@ -321,6 +348,8 @@ const addQuickOrder = async (req, res) => {
 }
 
 module.exports = {
+    getPaymentMethodsPublic: ctrlWrapper(getPaymentMethodsPublic),
+
     getDeliveryCity: ctrlWrapper(getDeliveryCity),
     getWarehouses: ctrlWrapper(getWarehouses),
     addOrder: ctrlWrapper(addOrder),

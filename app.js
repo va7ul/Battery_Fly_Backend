@@ -7,6 +7,7 @@ const authRouter = require('./routes/api/auth');
 const productsRouter = require('./routes/api/products')
 const userRouter = require('./routes/api/user')
 const orderRouter = require('./routes/api/order')
+const paymentMethodsRouter = require('./routes/api/paymentMethods')
 const print3dRouter = require('./routes/api/print3d')
 const feedBackRouter = require('./routes/api/feedBack')
 const heroRouter = require('./routes/api/hero')
@@ -23,6 +24,10 @@ app.use('/api/auth', authRouter);
 app.use('/api/products', productsRouter);
 app.use('/api/user', userRouter)
 app.use('/api/order', orderRouter)
+// ⚠️ Окремим кореневим шляхом, а не всередині /api/order: це не дія над
+// замовленням, а конфіг магазину, і читає його checkout ще до того, як
+// замовлення існує.
+app.use('/api/payment-methods', paymentMethodsRouter)
 app.use('/api/3dprint', print3dRouter)
 app.use('/api/feedback', feedBackRouter)
 app.use('/api/hero', heroRouter)
