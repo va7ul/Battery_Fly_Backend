@@ -1,4 +1,5 @@
 const { Settings } = require('../models/settings');
+const { getPaymentMethods } = require('./paymentMethods');
 const { DEFAULT_TEMPLATES, TEMPLATE_MATRIX } = require('./messageTemplates');
 
 // Налаштування — singleton. Документа може не бути (свіжа база, перший запуск),
@@ -46,6 +47,10 @@ function toPlainSettings(settings) {
   return {
     prepaymentPercent: settings.prepaymentPercent,
     requisites: settings.requisites,
+    // ⚠️ Через getPaymentMethods, а не піддокументом як є: документ міг бути
+    // створений до появи поля, і адмінці має приїхати повний набір із true,
+    // а не порожнеча, у якій перемикачів просто не буде.
+    paymentMethods: getPaymentMethods(settings),
     messageTemplates: templatesToObject(settings),
     // Розгортаємо явно, а не віддаємо піддокумент як є: у JSON з Mongoose
     // приїхали б ще _id і зайві методи, і адмінка слала б їх назад у PUT.

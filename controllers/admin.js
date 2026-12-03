@@ -19,6 +19,9 @@ const {
   getMissingSenderFields,
   CASH_ON_DELIVERY,
   САМОВИВІЗ,
+  PAYMENT_METHOD_KEYS,
+  getPaymentMethods,
+  getEnabledKeys,
 } = require('../helpers');
 const { npPost, deleteInternetDocument,
   NovaPoshtaError } = require('../helpers/novaposhta');
@@ -1253,8 +1256,46 @@ const updateShopSettings = async (req, res) => {
   }
 
   const settings = await loadSettings();
-  const { prepaymentPercent, requisites, messageTemplates, npSender, npDefaults } =
-    req.body;
+  const {
+    prepaymentPercent,
+    requisites,
+    messageTemplates,
+    npSender,
+    npDefaults,
+    paymentMethods,
+  } = req.body;
+
+  // ⚠️ Магазин без жодного способу оплати не може прийняти замовлення взагалі.
+  // Перевірка тут, а не лише в адмінці: вона на Netlify й може відстати від
+  // бека, а ціна помилки — сайт, який мовчки перестав продавати.
+  if (paymentMethods !== undefined) {
+    if (typeof paymentMethods !== 'object' || paymentMethods === null) {
+      throw HttpError(400, 'paymentMethods має бути обʼєктом');
+    }
+
+    // Рахуємо від ПОТОЧНОГО стану з накладеною правкою: адмінка може надіслати
+    // лише змінений перемикач, і судити про «лишився хоч один» за самим тілом
+    // запиту означало б заборонити нормальні часткові збереження.
+    const наступні = { ...getPaymentMethods(settings) };
+
+    PAYMENT_METHOD_KEYS.forEach(key => {
+      if (paymentMethods[key] !== undefined) {
+        if (typeof paymentMethods[key] !== 'boolean') {
+          throw HttpError(400, `paymentMethods.${key} має бути true або false`);
+        }
+
+        наступні[key] = paymentMethods[key];
+      }
+    });
+
+    if (getEnabledKeys(наступні).length === 0) {
+      throw HttpError(400, 'Має лишитись хоча б один спосіб оплати');
+    }
+
+    PAYMENT_METHOD_KEYS.forEach(key => {
+      settings.paymentMethods[key] = наступні[key];
+    });
+  }
 
   if (prepaymentPercent !== undefined) {
     const percent = Number(prepaymentPercent);
