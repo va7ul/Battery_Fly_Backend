@@ -89,6 +89,24 @@ function buildReturnPayload({ orderId, sum, storeReturnId, returnMoneyToCard }) 
   };
 }
 
+// Стани замовлення в «Оплаті частинами». Назви приходять від monobank як є
+// (order_state та order_sub_state) і досі ніде не були записані словником —
+// controllers/monopay.js порівнює з рядком 'FAIL' на місці.
+//
+// ⚠️ Знадобились дашборду: йому треба знати, який стан означає «гроші в
+// магазині». Тримаємо вокабуляр тут, поряд з рештою monopay, а не в
+// дашборді — інакше наступне місце, якому це знадобиться, заведе свій
+// список, і вони розійдуться.
+const MONOPAY_STATE = {
+  SUCCESS: 'SUCCESS',
+  FAIL: 'FAIL',
+};
+
+// Підстани, у яких розстрочка вже діє: товар відвантажено, магазин свої гроші
+// отримав. Решта (очікує клієнта, очікує відвантаження, повернено) оплатою не
+// є — у першому випадку ще немає, в останньому вже немає.
+const MONOPAY_ACTIVE_SUB_STATES = ['ACTIVE', 'DONE'];
+
 module.exports = {
   monopayClient,
   signBody,
@@ -97,4 +115,6 @@ module.exports = {
   buildCreatePayload,
   buildOrderIdPayload,
   buildReturnPayload,
+  MONOPAY_STATE,
+  MONOPAY_ACTIVE_SUB_STATES,
 };

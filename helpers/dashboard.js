@@ -12,7 +12,9 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 // Замовлення, які не рахуються у виторг. Скасоване замовлення — це не продаж,
 // і показувати його в revenue/середньому чеку означало б брехати власнику.
-const { ORDER_STATUS } = require('./orderStatus');
+const { ORDER_STATUS, CARD_ONLINE, MONOPAY_PARTS } = require('./orderStatus');
+const { ACQUIRING_STATUS } = require('./acquiring');
+const { MONOPAY_STATE, MONOPAY_ACTIVE_SUB_STATES } = require('./monopay');
 
 const CANCELLED_STATUS = ORDER_STATUS.CANCELLED;
 
@@ -133,21 +135,35 @@ function resolvePeriod(period, fromRaw, toRaw, monthRaw) {
 
       const previousStart = startOfKyivMonth(parts.year, parts.month - 1);
 
-      // Порівнюємо з ТАКОЮ САМОЮ частиною попереднього місяця, а не з усім
-      // ним: 7 днів вересня проти повного серпня показували б обвал на 70%,
-      // якого немає. Для завершеного місяця обрізання нічого не змінює —
-      // виходить повний попередній місяць.
+      // Місяць ще триває, якщо «зараз» не дійшло до його кінця.
+      const триває = now.getTime() < nextMonth.getTime();
+
+      // Незавершений місяць порівнюємо з ТАКОЮ САМОЮ його частиною в
+      // попередньому: 7 днів вересня проти повного серпня показували б обвал
+      // на 70%, якого немає.
+      //
+      // ⚠️ Для завершеного місяця це ОКРЕМА гілка, а не те саме обрізання.
+      // Обрізання міряє попередній місяць тривалістю поточного, а місяці
+      // різної довжини: листопад (30 днів) відрізав жовтню 31-ше число, а
+      // лютий відрізав січню аж три дні. База виходила заниженою, і зростання
+      // на дашборді — завищеним.
+      const previousTo = триває
+        ? new Date(
+            Math.min(
+              from.getTime(),
+              previousStart.getTime() + (to.getTime() - from.getTime())
+            )
+          )
+        : from;
+
       return {
         from,
         to,
         previous: {
           from: previousStart,
-          to: new Date(
-            Math.min(
-              from.getTime(),
-              previousStart.getTime() + (to.getTime() - from.getTime())
-            )
-          ),
+          // Кінець попереднього місяця — це початок поточного: межа одна й та
+          // сама, тож жодна доба не губиться й не рахується двічі.
+          to: previousTo,
         },
       };
     }
@@ -213,7 +229,60 @@ const itemSum = path => ({
 
 const ITEM_SUM = itemSum('$cartItems');
 
-const paidMatch = (from, to) => ({
+// Статуси, у яких гроші вже в магазині. Далі по конвеєру платіж сам по собі
+// не зникає, тож «Відправлено» і «Доставлено» теж рахуються оплаченими.
+const PAID_STATUSES = [
+  ORDER_STATUS.PAID,
+  ORDER_STATUS.SHIPPED,
+  ORDER_STATUS.DELIVERED,
+];
+
+// Чи дійшли гроші до магазину.
+//
+// ⚠️ Навіщо взагалі. Платіжний шлюз СВІДОМО не чіпає робочий статус замовлення
+// (controllers/acquiring.js, applyStatusToOrder) — його веде менеджер. Тому
+// невдала розстрочка лишається в статусі «Нове»: не скасована, а отже для
+// фільтра «все, крім скасованого» була повноцінним виторгом. Власник бачив у
+// виторзі гроші, яких не отримував.
+//
+// ⚠️ Ознака оплати в кожного способу своя, і вигадувати її тут не можна:
+// картка живе в `acquiringStatus`, розстрочка — у `monopayState`/
+// `monopaySubState`, а накладений платіж і рахунок шлюзу не мають узагалі.
+// Значення взяті з тих самих станів, за якими адмінка малює бейдж оплати
+// (utils/helpers/payment.ts) — другий словник розійшовся б із нею, як колись
+// розійшлися статуси Нової Пошти.
+//
+// ⚠️ Робочий статус лишається РІВНОПРАВНОЮ ознакою поряд зі шлюзом, а не
+// запасною. Інакше з виторгу випали б замовлення, оплачені до появи
+// еквайрингу (`acquiringStatus` у них порожній), і ті, де менеджер підтвердив
+// оплату іншим шляхом. Крок уперед по статусу адмінка й так закриває, поки
+// банк не підтвердив (getAdvanceLockReason), тож підтверджений статус — це
+// рішення людини, а не випадковість.
+//
+// ⚠️ `hold` (кошти лише заблоковані) і `reversed` (оплату повернено) за
+// оплату не рахуються: у першому випадку гроші ще не списані, у другому —
+// уже повернені.
+const CONFIRMED_PAYMENT = {
+  $or: [
+    { status: { $in: PAID_STATUSES } },
+    { payment: CARD_ONLINE, acquiringStatus: ACQUIRING_STATUS.SUCCESS },
+    { payment: MONOPAY_PARTS, monopayState: MONOPAY_STATE.SUCCESS },
+    { payment: MONOPAY_PARTS, monopaySubState: { $in: MONOPAY_ACTIVE_SUB_STATES } },
+  ],
+};
+
+// Замовлення періоду, які рахуються ГРОШИМА: виторг, середній чек, виторг по
+// категоріях, по днях, по способах оплати, суми топ-клієнтів.
+const revenueMatch = (from, to) => ({
+  createdAt: { $gte: from, $lt: to },
+  status: { $ne: CANCELLED_STATUS },
+  ...CONFIRMED_PAYMENT,
+});
+
+// Замовлення періоду, які рахуються ШТУКАМИ. Тут потрібні всі, крім
+// скасованих: картка «Замовлень» відповідає на питання «скільки замовлень
+// прийшло», і неоплачене замовлення — теж звернення, яке магазин обробляв.
+const ordersMatch = (from, to) => ({
   createdAt: { $gte: from, $lt: to },
   status: { $ne: CANCELLED_STATUS },
 });
@@ -221,24 +290,40 @@ const paidMatch = (from, to) => ({
 // ─── Пульс ─────────────────────────────────────────────────────────────────
 
 async function aggregateTotals(Order, from, to) {
-  const [row] = await Order.aggregate([
-    { $match: paidMatch(from, to) },
-    {
-      $group: {
-        _id: null,
-        revenue: { $sum: toNumber('$together') },
-        ordersCount: { $sum: 1 },
+  // ⚠️ Два окремих рахунки, бо бази різні: гроші — з підтверджених оплат,
+  // кількість — з усіх незаскасованих.
+  const [[paidRow], [ordersRow]] = await Promise.all([
+    Order.aggregate([
+      { $match: revenueMatch(from, to) },
+      {
+        $group: {
+          _id: null,
+          revenue: { $sum: toNumber('$together') },
+          count: { $sum: 1 },
+        },
       },
-    },
+    ]),
+    Order.aggregate([
+      { $match: ordersMatch(from, to) },
+      { $group: { _id: null, count: { $sum: 1 } } },
+    ]),
   ]);
 
-  const revenue = row ? row.revenue : 0;
-  const ordersCount = row ? row.ordersCount : 0;
+  const revenue = paidRow ? paidRow.revenue : 0;
+  const paidOrdersCount = paidRow ? paidRow.count : 0;
+  const ordersCount = ordersRow ? ordersRow.count : 0;
 
   return {
     revenue,
     ordersCount,
-    avgCheck: ordersCount ? Math.round(revenue / ordersCount) : 0,
+    // Скільки замовлень дало цей виторг. Їде на фронт, щоб середній чек не
+    // виглядав помилкою: ділити показану кількість замовлень на показаний
+    // виторг більше не можна — бази різні, і підпис на картці це пояснює.
+    paidOrdersCount,
+    // ⚠️ Середній чек рахується по ОПЛАЧЕНИХ, а не по всіх: інакше
+    // підтверджені гроші ділились би на кількість, яка включає неоплачені,
+    // і показник був би занижений рівно на долю неоплачених.
+    avgCheck: paidOrdersCount ? Math.round(revenue / paidOrdersCount) : 0,
   };
 }
 
@@ -570,7 +655,7 @@ function selectInactiveWholesale(customers, limit = 10) {
 
 async function aggregateTopCustomers(Order, from, to, wholesaleKeys, limit = 8) {
   const rows = await Order.aggregate([
-    { $match: paidMatch(from, to) },
+    { $match: revenueMatch(from, to) },
     {
       $group: {
         _id: CUSTOMER_KEY,
@@ -646,7 +731,7 @@ async function aggregateNewVsReturning(Order, from, to) {
 // виторгом до копійок.
 async function aggregateRevenueByCategory(Order, from, to) {
   const rows = await Order.aggregate([
-    { $match: paidMatch(from, to) },
+    { $match: revenueMatch(from, to) },
     // Валова сума позицій — знаменник розподілу. Рахується ДО $unwind, поки
     // кошик ще цілий.
     {
@@ -697,7 +782,7 @@ async function aggregateRevenueByCategory(Order, from, to) {
 
 async function aggregatePaymentMethods(Order, from, to) {
   const rows = await Order.aggregate([
-    { $match: paidMatch(from, to) },
+    { $match: revenueMatch(from, to) },
     {
       $group: {
         _id: { $ifNull: ['$payment', 'Не вказано'] },
@@ -719,7 +804,7 @@ async function aggregatePaymentMethods(Order, from, to) {
 // інакше вечірні замовлення падали б у наступну добу.
 async function aggregateRevenueByDay(Order, from, to) {
   const rows = await Order.aggregate([
-    { $match: paidMatch(from, to) },
+    { $match: revenueMatch(from, to) },
     {
       $group: {
         _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: TIME_ZONE } },
