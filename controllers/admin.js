@@ -1189,8 +1189,15 @@ const getDashboard = async (req, res) => {
         previousTo: range.previous.to,
       },
       pulse: {
+        // ⚠️ `count` — скільки замовлень дало цей виторг (те саме поле, що
+        // й у часу обробки: «на скількох це пораховано»). Воно МЕНШЕ за
+        // ordersCount, бо гроші рахуються з підтверджених оплат, а замовлення
+        // — з усіх незаскасованих. Без цього числа середній чек читався б як
+        // помилка: ділити показаний виторг на показану кількість замовлень
+        // більше не можна.
         revenue: {
           value: totals.revenue,
+          count: totals.paidOrdersCount,
           change: dashboard.percentChange(totals.revenue, prevTotals.revenue),
         },
         ordersCount: {
@@ -1199,6 +1206,7 @@ const getDashboard = async (req, res) => {
         },
         avgCheck: {
           value: totals.avgCheck,
+          count: totals.paidOrdersCount,
           change: dashboard.percentChange(totals.avgCheck, prevTotals.avgCheck),
         },
         // hours === null означає "даних ще нема" (жодного замовлення з
