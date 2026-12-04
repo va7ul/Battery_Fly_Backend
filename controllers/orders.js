@@ -144,29 +144,37 @@ const addOrder = async (req, res) => {
 
     await logOrderCreated(order);
 
-    if (promoCode) {
-
-        const promo = await PromoCode.findOne({ name: promoCode })
-        
-        if (promo) {
-            const user = await User.findOne({ email });
-            user.promoCodes.push(promoCode);
-            await user.save();
-        }
-        
-        
-    }
-    
     if (!order) {
         throw HttpError(500, 'Internal server error, write order in DB');
     }
 
-    const user = await User.findOne({ email })
-  
-  if (user) {
-    user.orders.push(numberOfOrder)
-    await user.save();
-  }
+    // Позначки в акаунті покупця: номер замовлення в історію і витрачений
+    // промокод.
+    //
+    // ⚠️ Акаунта може не бути — і це НОРМА, а не збій. Замовлення оформлюють
+    // гостем, а поле E-пошти на checkout підставляється з акаунта, але
+    // редаговане: залогінений покупець виправляє його на інше, якого в
+    // користувачах немає. Промокод писався тут без цієї перевірки, і такий
+    // запит падав — причому ПІСЛЯ того, як замовлення вже створене й номер
+    // витрачений: менеджер бачив замовлення, а покупець — помилку без номера
+    // і вважав, що не купив.
+    //
+    // ⚠️ Один пошук на обидві позначки. Доти їх було два однакових, і
+    // перевірку забули рівно в одному — поки запити роздільні, вони
+    // розійдуться знову.
+    const user = await User.findOne({ email });
+
+    if (user) {
+        user.orders.push(numberOfOrder);
+
+        // Назву промокоду присилає форма, тож вона може бути будь-якою —
+        // позначаємо витраченим лише той, що справді існує.
+        if (promoCode && (await PromoCode.findOne({ name: promoCode }))) {
+            user.promoCodes.push(promoCode);
+        }
+
+        await user.save();
+    }
   
     
   
