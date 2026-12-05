@@ -557,9 +557,17 @@ async function aggregateLowStock(Product, ProductZbirky) {
 // скасоване. Перелік проміжних статусів залежить від способу оплати й з часом
 // змінюватиметься — білий список довелося б правити при кожній такій зміні,
 // і блок мовчки переставав би показувати частину замовлень.
+// ⚠️ ЄДИНИЙ блок дашборду БЕЗ SITE_ONLY — і це свідомо.
+//
+// Решта одинадцяти агрегацій цього файлу лишаються сайтовими: грошові числа
+// власник вирішив тримати окремо по каналах. Але «Замовлення в роботі» — не
+// звіт, а СПИСОК РОБОТИ. Відколи менеджер обробляє замовлення Prom у нашій
+// адмінці, ховати їх звідси означає, що єдине місце «що треба зробити
+// сьогодні» показує половину роботи. Саме так три вручені замовлення Prom
+// простояли в «Принят», поки їх не знайшли вручну.
 async function aggregateOrdersInWork(Order, limit = 15) {
   return Order.aggregate([
-    { $match: { ...SITE_ONLY, status: { $nin: [ORDER_STATUS.DELIVERED, ORDER_STATUS.CANCELLED] } } },
+    { $match: { status: { $nin: [ORDER_STATUS.DELIVERED, ORDER_STATUS.CANCELLED] } } },
     { $sort: { createdAt: -1 } },
     { $limit: limit },
     {
@@ -584,8 +592,27 @@ async function aggregateOrdersInWork(Order, limit = 15) {
         // $arrayElemAt, а не $first: $first як оператор масиву з'явився лише в
         // MongoDB 4.4, і на старішому сервері агрегація впала б цілком —
         // разом з усім дашбордом, бо блоки рахуються одним Promise.all.
-        firstItemName: { $arrayElemAt: ['$cartItems.name', 0] },
-        itemsCount: { $size: { $ifNull: ['$cartItems', []] } },
+        // ⚠️ Назву й кількість беремо з ТОГО масиву, який у цього каналу
+        // непорожній: у сайтових це cartItems, у Prom — promProducts
+        // (кошик там порожній, бо зіставлення товарів Prom з нашим каталогом
+        // не існує). Без цього рядок Prom показував би порожню назву й «0».
+        firstItemName: {
+          $ifNull: [
+            { $arrayElemAt: ['$cartItems.name', 0] },
+            { $arrayElemAt: ['$promProducts.name', 0] },
+          ],
+        },
+        itemsCount: {
+          $cond: [
+            { $gt: [{ $size: { $ifNull: ['$cartItems', []] } }, 0] },
+            { $size: { $ifNull: ['$cartItems', []] } },
+            { $size: { $ifNull: ['$promProducts', []] } },
+          ],
+        },
+        // Канал і назва способу оплати Prom: у рядку треба показати бейдж і
+        // зрозумілу оплату («Пром-оплата»), а не наш службовий слаг 'prom'.
+        source: 1,
+        promPaymentName: 1,
       },
     },
   ]);
@@ -786,7 +813,9 @@ async function aggregateTopCustomers(Order, from, to, wholesaleKeys, limit = 8) 
       },
     },
     { $match: { _id: { $ne: '' } } },
-    { $sort: { totalSum: -1 } },
+    // ⚠️ І тут: при рівних сумах на межі limit склад списку інакше
+    // мінявся б від запиту до запиту.
+    { $sort: { totalSum: -1, _id: 1 } },
     { $limit: limit },
   ]);
 
@@ -887,7 +916,8 @@ async function aggregateRevenueByCategory(Order, from, to) {
         itemsCount: { $sum: toNumber({ $ifNull: ['$cartItems.quantityOrdered', 1] }) },
       },
     },
-    { $sort: { revenue: -1 } },
+    // Той самий запобіжник від довільного порядку при рівних сумах.
+    { $sort: { revenue: -1, _id: 1 } },
     { $limit: 12 },
   ]);
 
@@ -908,7 +938,12 @@ async function aggregatePaymentMethods(Order, from, to) {
         revenue: { $sum: toNumber('$together') },
       },
     },
-    { $sort: { ordersCount: -1 } },
+    // ⚠️ Другий ключ сортування обов'язковий. За однакової кількості
+    // замовлень Mongo віддає групи в довільному порядку, і блок «Способи
+    // оплати» перетасовувався сам собою між оновленнями сторінки — власник
+    // бачив щоразу інший порядок при тих самих числах. Знайдено регресійним
+    // тестом, який порівнює дашборд побайтово.
+    { $sort: { ordersCount: -1, _id: 1 } },
   ]);
 
   return rows.map(row => ({

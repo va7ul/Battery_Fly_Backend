@@ -28,10 +28,9 @@ const { npPost, deleteInternetDocument,
 const {
   resolveCityRef,
   resolveWarehouse,
-  ensureRecipient,
   redeliverySum,
-  buildTtnPayload,
   explainRedeliveryRefusal,
+  створитиНакладнуЗаАдресою,
 } = require('../helpers/ttn');
 const { Contact } = require('../models/contact');
 const { normalizePhone, toUaPhone } = require('../helpers/phone');
@@ -547,6 +546,17 @@ const getOrders = async (req, res) => {
           // більше нізвідки (cartItems у таких замовлень порожній).
           promProducts: order.promProducts,
           promDeclarationNumber: order.promDeclarationNumber,
+          promTtnSource: order.promTtnSource,
+          promTtnAccepted: order.promTtnAccepted,
+          // ⚠️ promUnifiedStatus потрібен саме в СПИСКУ: з нього адмінка
+          // рахує «не забрав» у статистиці клієнта, проходячи по всіх його
+          // замовленнях. Брати його з promRaw не вийде — сире замовлення в
+          // список свідомо не їде.
+          promUnifiedStatus: order.promUnifiedStatus,
+          promFreeDelivery: order.promFreeDelivery,
+          promNpStatusCode: order.promNpStatusCode,
+          promNpStatusText: order.promNpStatusText,
+          promNpStatusUpdatedAt: order.promNpStatusUpdatedAt,
           // promRaw свідомо НЕ віддаємо: це сире замовлення Prom цілком, воно
           // нікому не потрібне в списку й роздуло б відповідь у кілька разів.
         };
@@ -2121,60 +2131,17 @@ const setContactStage = async (req, res) => {
 //
 // Повертає { ttn, ttnRef, ... } або кидає NovaPoshtaError / HttpError.
 async function створитиНакладну({ order, settings, manual, адреса, отримувач }) {
-  // Адреса отримувача відновлюється з тексту: Ref у замовленні не зберігався,
-  // а назви Пошти однозначні.
+  // Адреса отримувача відновлюється з ТЕКСТУ: Ref у сайтовому замовленні не
+  // зберігався, а назви Пошти однозначні.
+  //
+  // ⚠️ Для замовлень з Prom цей шлях не годиться: там адреса приходить у
+  // власному форматі, який із довідником Пошти не зіставляється, зате є
+  // готові Ref-и. Тому все, що йде ПІСЛЯ пошуку адреси, винесено спільним у
+  // helpers/ttn.js, а тут лишилось рівно «знайти за назвою».
   const city = await resolveCityRef(адреса.cityName);
   const warehouse = await resolveWarehouse(адреса.cityName, адреса.warehouseName);
 
-  const senderCity = await resolveCityRef(settings.npSender.cityName);
-  const senderWarehouse = await resolveWarehouse(
-    settings.npSender.cityName,
-    settings.npSender.warehouseName
-  );
-
-  if (warehouse.maxWeight && manual.weight > warehouse.maxWeight) {
-    throw HttpError(
-      400,
-      `Вага ${manual.weight} кг перевищує ліміт цього відділення (${warehouse.maxWeight} кг). ` +
-        `Це ${warehouse.category === 'Postomat' ? 'поштомат' : 'відділення'}, ` +
-        'оберіть меншу вагу або домовтесь про іншу адресу.'
-    );
-  }
-
-  const recipient = await ensureRecipient({
-    firstName: отримувач.firstName,
-    lastName: отримувач.lastName,
-    middleName: отримувач.middleName,
-    phone: отримувач.phone,
-  });
-
-  const payload = buildTtnPayload({
-    order,
-    sender: settings.npSender,
-    senderCity,
-    senderWarehouse,
-    recipient,
-    city,
-    warehouse,
-    manual,
-    recipientPhone: отримувач.phone,
-  });
-
-  const created = await npPost('InternetDocument', 'save', payload);
-  const document = created[0];
-
-  if (!document || !document.IntDocNumber) {
-    throw new NovaPoshtaError(['Нова Пошта не повернула номер ТТН']);
-  }
-
-  return {
-    ttn: document.IntDocNumber,
-    ttnRef: document.Ref || null,
-    cost: document.CostOnSite,
-    estimatedDeliveryDate: document.EstimatedDeliveryDate,
-    serviceType: payload.ServiceType,
-    warehouseCategory: warehouse.category,
-  };
+  return створитиНакладнуЗаАдресою({ order, settings, manual, city, warehouse, отримувач });
 }
 
 // Куди і кому їде ця посилка.

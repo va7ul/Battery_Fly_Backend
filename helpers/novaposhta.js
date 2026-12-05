@@ -151,6 +151,72 @@ async function resolveWarehouse(cityName, warehouseName) {
   };
 }
 
+// Відділення за REF, а не за назвою.
+//
+// ⚠️ Навіщо окремий шлях. Замовлення з Prom приносить адресу двома формами:
+// людським рядком (`delivery_address` — «м. Павлоград (Дніпропетровська обл.),
+// м. Павлоград (Дніпропетровська обл.), №11 (до 30 кг на одне місце): просп.
+// Шахтобудівників, 13») і структурою `recipient_address`, де лежать city_id і
+// warehouse_id — це REF-и Нової Пошти. Зіставляти перший рядок із назвами
+// довідника марно: формат Prom із ним не збігається, і resolveWarehouse
+// чесно відповість «відділення не знайдено» на цілком правильну адресу.
+// Ref же Пошта розуміє напряму.
+//
+// Повертає ту саму форму, що resolveWarehouse, — щоб buildTtnPayload і
+// перевірка ліміту ваги не знали, звідки взялось відділення.
+async function resolveWarehouseByRef(ref) {
+  const query = String(ref || '').trim();
+
+  if (!query) {
+    throw new NovaPoshtaError(['Відділення в замовленні порожнє']);
+  }
+
+  const warehouses = await npPost('Address', 'getWarehouses', {
+    Ref: query,
+    Language: 'UA',
+  });
+
+  const exact = warehouses.find(item => item.Ref === query);
+
+  if (!exact) {
+    throw new NovaPoshtaError([
+      `Відділення з кодом «${query}» не знайдено в довіднику Нової Пошти.`,
+    ]);
+  }
+
+  return {
+    ref: exact.Ref,
+    name: exact.Description,
+    cityRef: exact.CityRef,
+    category: exact.CategoryOfWarehouse,
+    maxWeight:
+      Number(exact.PlaceMaxWeightAllowed) || Number(exact.TotalMaxWeightAllowed) || null,
+    limitsOnDimensions: exact.ReceivingLimitationsOnDimensions || null,
+  };
+}
+
+// Місто за REF. Потрібне разом із resolveWarehouseByRef: Prom дає обидва коди,
+// і змішувати «місто за назвою, відділення за кодом» означало б зберегти
+// рівно ту проблему, заради якої й додавався пошук за кодом.
+async function resolveCityByRef(ref) {
+  const query = String(ref || '').trim();
+
+  if (!query) {
+    throw new NovaPoshtaError(['Місто в замовленні порожнє']);
+  }
+
+  const cities = await npPost('Address', 'getCities', { Ref: query });
+  const exact = cities.find(item => item.Ref === query);
+
+  if (!exact) {
+    throw new NovaPoshtaError([
+      `Місто з кодом «${query}» не знайдено в довіднику Нової Пошти.`,
+    ]);
+  }
+
+  return { ref: exact.Ref, name: exact.Description };
+}
+
 // Видалити накладну в Новій Пошті.
 //
 // ⚠️ Приймає REF накладної (GUID), а не її номер. Номер друкують на наліпці,
@@ -182,6 +248,8 @@ module.exports = {
   npPost,
   resolveCityRef,
   resolveWarehouse,
+  resolveCityByRef,
+  resolveWarehouseByRef,
   deleteInternetDocument,
   NovaPoshtaError,
 };

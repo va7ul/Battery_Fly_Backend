@@ -2,6 +2,7 @@ const express = require('express');
 const { validateBody, authAdm, upload, uploadProductImages } = require('../../middlewares');
 const { schemas } = require('../../models/admin');
 const ctrl = require('../../controllers/admin');
+const promCtrl = require('../../controllers/prom');
 
 const router = express.Router();
 
@@ -56,6 +57,18 @@ router.get('/np/tracking-status', authAdm, ctrl.getNpTrackingStatus);
 router.post('/prom/sync', authAdm, ctrl.syncPromOrders);
 // Коли імпорт проходив востаннє і чим закінчив.
 router.get('/prom/status', authAdm, ctrl.getPromSyncStatus);
+
+// ─── Дії менеджера над Prom-замовленням ───
+//
+// ⚠️ БІЛИЙ СПИСОК, а не послаблення сторожа. Редагування Prom-замовлення
+// через /put-order/:id лишається закритим (409): правку цілим об'єктом
+// затер би наступний прохід імпорту. Тут — три вузькі дії, кожна робить рівно
+// одне й перечитує дзеркало з Prom.
+router.post('/prom/orders/:numberOfOrder/status', authAdm, promCtrl.setPromStatus);
+router.post('/prom/orders/:numberOfOrder/cancel', authAdm, promCtrl.cancelPromOrder);
+router.post('/prom/orders/:numberOfOrder/ttn', authAdm, promCtrl.createPromTtn);
+// Повторна передача номера накладної: накладна створена, а Prom її не прийняв.
+router.post('/prom/orders/:numberOfOrder/ttn/resend', authAdm, promCtrl.resendPromTtn);
 
 // Посилки замовлення: формування накладних, скидання, контроль повноти.
 //
