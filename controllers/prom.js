@@ -193,6 +193,10 @@ async function адресаProm(order) {
   return { city, warehouse };
 }
 
+// Номер накладної в сирому замовленні Prom.
+const номерНакладноїProm = promOrder =>
+  ((promOrder && promOrder.delivery_provider_data) || {}).declaration_number || '';
+
 const createPromTtn = async (req, res) => {
   const { order, admin } = await знайти(req);
 
@@ -203,6 +207,32 @@ const createPromTtn = async (req, res) => {
     throw HttpError(
       409,
       `Для цього замовлення вже є накладна ${order.promDeclarationNumber}`
+    );
+  }
+
+  // ⚠️ І ПЕРЕПИТУЄМО PROM, а не віримо лише своєму дзеркалу.
+  //
+  // Дзеркало відстає на час до наступного проходу імпорту (до десяти хвилин).
+  // Якщо за цей проміжок власник виписав накладну в кабінеті Prom, у нас поле
+  // ще порожнє — і ми спокійно створили б ДРУГУ накладну в Пошті, за яку вже
+  // списано гроші. Гірше: одразу після створення дзеркало підтягнуло б із
+  // Prom його власний номер, і наш новий зник би без сліду. Саме цей слід і
+  // лишився б єдиним доказом, що гроші пішли.
+  //
+  // Один зайвий GET проти оплаченої дубль-накладної — обмін очевидний.
+  const уProm = await fetchPromOrder(order.promOrderId);
+  const номерУProm = (номерНакладноїProm(уProm) || '').trim();
+
+  if (номерУProm) {
+    await Order.updateOne(
+      { _id: order._id },
+      { $set: { promDeclarationNumber: номерУProm, promTtnSource: 'prom' } }
+    );
+
+    throw HttpError(
+      409,
+      `У Prom для цього замовлення вже є накладна ${номерУProm} — ` +
+        'її виписали в кабінеті. Картку оновлено.'
     );
   }
 
