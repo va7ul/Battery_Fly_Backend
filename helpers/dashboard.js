@@ -557,9 +557,17 @@ async function aggregateLowStock(Product, ProductZbirky) {
 // скасоване. Перелік проміжних статусів залежить від способу оплати й з часом
 // змінюватиметься — білий список довелося б правити при кожній такій зміні,
 // і блок мовчки переставав би показувати частину замовлень.
+// ⚠️ ЄДИНИЙ блок дашборду БЕЗ SITE_ONLY — і це свідомо.
+//
+// Решта одинадцяти агрегацій цього файлу лишаються сайтовими: грошові числа
+// власник вирішив тримати окремо по каналах. Але «Замовлення в роботі» — не
+// звіт, а СПИСОК РОБОТИ. Відколи менеджер обробляє замовлення Prom у нашій
+// адмінці, ховати їх звідси означає, що єдине місце «що треба зробити
+// сьогодні» показує половину роботи. Саме так три вручені замовлення Prom
+// простояли в «Принят», поки їх не знайшли вручну.
 async function aggregateOrdersInWork(Order, limit = 15) {
   return Order.aggregate([
-    { $match: { ...SITE_ONLY, status: { $nin: [ORDER_STATUS.DELIVERED, ORDER_STATUS.CANCELLED] } } },
+    { $match: { status: { $nin: [ORDER_STATUS.DELIVERED, ORDER_STATUS.CANCELLED] } } },
     { $sort: { createdAt: -1 } },
     { $limit: limit },
     {
@@ -584,8 +592,27 @@ async function aggregateOrdersInWork(Order, limit = 15) {
         // $arrayElemAt, а не $first: $first як оператор масиву з'явився лише в
         // MongoDB 4.4, і на старішому сервері агрегація впала б цілком —
         // разом з усім дашбордом, бо блоки рахуються одним Promise.all.
-        firstItemName: { $arrayElemAt: ['$cartItems.name', 0] },
-        itemsCount: { $size: { $ifNull: ['$cartItems', []] } },
+        // ⚠️ Назву й кількість беремо з ТОГО масиву, який у цього каналу
+        // непорожній: у сайтових це cartItems, у Prom — promProducts
+        // (кошик там порожній, бо зіставлення товарів Prom з нашим каталогом
+        // не існує). Без цього рядок Prom показував би порожню назву й «0».
+        firstItemName: {
+          $ifNull: [
+            { $arrayElemAt: ['$cartItems.name', 0] },
+            { $arrayElemAt: ['$promProducts.name', 0] },
+          ],
+        },
+        itemsCount: {
+          $cond: [
+            { $gt: [{ $size: { $ifNull: ['$cartItems', []] } }, 0] },
+            { $size: { $ifNull: ['$cartItems', []] } },
+            { $size: { $ifNull: ['$promProducts', []] } },
+          ],
+        },
+        // Канал і назва способу оплати Prom: у рядку треба показати бейдж і
+        // зрозумілу оплату («Пром-оплата»), а не наш службовий слаг 'prom'.
+        source: 1,
+        promPaymentName: 1,
       },
     },
   ]);
