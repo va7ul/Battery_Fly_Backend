@@ -1,15 +1,28 @@
-// Читання замовлень із Prom.ua.
+// Робота із замовленнями Prom.ua: читання (дзеркало) і дії менеджера.
 //
-// ФАЗА 1 — ДЗЕРКАЛО, І ТІЛЬКИ ЧИТАННЯ. Статус і стан оплати беруться з Prom як
-// є, наша логіка статусів до них не застосовується, у Prom не пишеться нічого.
-// Тут свідомо немає жодної функції, яка міняла б щось на боці Prom: зміна
-// статусів і повернення — Фаза 2, і доти навіть можливості помилитись бути не
-// має.
+// ДЗЕРКАЛО лишається основою: статус і стан оплати приходять з Prom, наша
+// логіка статусів до них не застосовується. Дії (set_status, передача номера
+// накладної) — це ЗАПИС у Prom, і кожна з них закінчується перечитуванням
+// замовлення, щоб дзеркало не розійшлося з дійсністю.
 //
-// ⚠️ Публічної документації Prom API не існує — усе нижче звірено з ЖИВИМИ
-// відповідями на 200 реальних замовленнях. Де поведінка неочевидна, у
-// коментарі сказано, що саме спостерігалось, щоб наступний читач не мусив
-// повторювати ту саму розвідку.
+// ⚠️ ГОЛОВНЕ ПРО ЗАПИС: у Prom успіх НЕ дорівнює HTTP 200. Дві різні пастки,
+// обидві перевірені на живому API:
+//
+//   1. Помилку запиту Prom віддає полем `error` у тілі з кодом 200.
+//   2. set_status віддає {processed_ids: […]}, і замовлення, яке він НЕ
+//      обробив, просто відсутнє в цьому масиві — без жодної помилки.
+//
+// Тому кожна записова функція тут перевіряє ТІЛО, а не код, і вважає дію
+// виконаною, лише побачивши підтвердження саме по нашому замовленню.
+//
+// ⚠️ Офіційна специфікація: prom.ua/cloud-cgi/static/uaprom-static/docs/swagger
+// (documentation.json). Усього 21 ендпоінт, записових для замовлень три:
+// orders/set_status, orders/refund і delivery/save_declaration_id. Створення
+// накладної в API НЕМАЄ — Prom лише приймає готовий номер.
+//
+// ⚠️ Решта поведінки звірена з ЖИВИМИ відповідями на всіх 338 реальних
+// замовленнях. Де вона неочевидна, у коментарі сказано, що саме
+// спостерігалось, щоб наступний читач не повторював ту саму розвідку.
 
 const axios = require('axios');
 
@@ -235,6 +248,38 @@ async function promGet(path, params = {}) {
   return data;
 }
 
+// Запис у Prom. Та сама перевірка `error` при HTTP 200, що й у читанні, —
+// вона тут навіть важливіша: мовчазно «успішна» зміна статусу означає, що
+// менеджер вважає замовлення обробленим, а в кабінеті Prom нічого не сталося.
+async function promPost(path, body) {
+  const { data } = await promClient.post(path, body, {
+    headers: {
+      Authorization: `Bearer ${getToken()}`,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+  });
+
+  if (data && data.error) {
+    throw new Error(`Prom API: ${data.error}`);
+  }
+
+  return data;
+}
+
+// Одне замовлення з Prom. Відповідь обгорнута в {order: …} — на відміну від
+// списку, який віддає {orders: […]}.
+async function fetchPromOrder(id) {
+  const data = await promGet(`/orders/${id}`);
+  const order = data && data.order;
+
+  if (!order) {
+    throw new Error(`Prom API: замовлення #${id} не повернулось`);
+  }
+
+  return order;
+}
+
 // Стеля limit у Prom — 100. Просили 300, отримали 100, без жодної помилки.
 const PROM_PAGE_LIMIT = 100;
 
@@ -390,6 +435,20 @@ function buildOrderFromProm(promOrder) {
     // створювали.
     promDeclarationNumber: providerData.declaration_number || null,
 
+    // Стан доставки очима Prom: 'delivered' | 'rejected' | null.
+    //
+    // ⚠️ Окремо від promStatus і потрібне саме тому, що вони розходяться: у
+    // живих даних є замовлення, де Пошта вже вручила (`delivered`), а статус
+    // у Prom лишився `received`. Звідси ж рахується «не забрав» у статистиці
+    // клієнта — `rejected`.
+    promUnifiedStatus: providerData.unified_status || null,
+
+    // Акція дешевої доставки. ⚠️ Поле зветься free, але сама акція —
+    // «Дешевая доставка»: частину платить продавець, решту Prom. Умови
+    // тримаємо текстом як є, бо вони різні в різних замовленнях.
+    promFreeDelivery: Boolean(promOrder.has_order_promo_free_delivery),
+    promPromotion: promOrder.ps_promotion || null,
+
     createdAt: new Date(promOrder.date_created),
     // Дата доставки потрібна лише «часу обробки» на дашборді, а той рахується
     // по сайтових замовленнях. Ставимо все одно — щоб поле не брехало, коли
@@ -404,6 +463,104 @@ function buildOrderFromProm(promOrder) {
     // prosale. Розбирати це все наперед немає потреби, а втратити — шкода.
     promRaw: promOrder,
   };
+}
+
+// ─── Дії менеджера (ЗАПИС у Prom) ──────────────────────────────────────────
+
+// Причини скасування. ЗАКРИТИЙ перелік із восьми ключів — узятий зі
+// специфікації (SetOrderStatus.cancellation_reason), не вигаданий.
+//
+// ⚠️ `текст: true` означає, що Prom ВИМАГАЄ cancellation_text. Без нього він
+// відмовить, тож перевіряємо це в себе заздалегідь — щоб менеджер побачив
+// зрозумілу вимогу у формі, а не відмову Prom після натискання.
+const PROM_CANCELLATION_REASONS = {
+  not_available: { підпис: 'Товару немає в наявності', текст: false },
+  price_changed: { підпис: 'Змінилась ціна', текст: true },
+  buyers_request: { підпис: 'На прохання покупця', текст: false },
+  not_enough_fields: { підпис: 'Недостатньо даних у замовленні', текст: true },
+  duplicate: { підпис: 'Замовлення-дублікат', текст: false },
+  invalid_phone_number: { підпис: 'Невірний номер телефону', текст: false },
+  less_than_minimal_price: { підпис: 'Сума менша за мінімальну', текст: false },
+  another: { підпис: 'Інша причина', текст: true },
+};
+
+// Статуси, які менеджер може виставити з нашої адмінки.
+//
+// ⚠️ Це НЕ весь enum Prom. `draft` сюди не входить — повернути замовлення в
+// чернетку означає сховати його з усіх списків; `canceled` має власну ручку,
+// бо вимагає причини.
+const PROM_SETTABLE_STATUSES = [
+  PROM_STATUS.RECEIVED,
+  PROM_STATUS.PAID,
+  PROM_STATUS.DELIVERED,
+];
+
+// Статуси, після яких дії вже не мають сенсу: замовлення закрите.
+const PROM_FINAL_STATUSES = [PROM_STATUS.DELIVERED, PROM_STATUS.CANCELED];
+
+// Зміна статусу замовлення в Prom.
+//
+// ⚠️ НАЙВАЖЛИВІШЕ В ЦЬОМУ ФАЙЛІ. Prom відповідає {processed_ids: […]} і
+// мовчки НЕ включає туди замовлення, яке не зміг обробити. Тобто «HTTP 200»
+// і навіть «немає error» ще нічого не означають: якщо нашого id в масиві
+// немає, статус НЕ змінився. Без цієї перевірки менеджер бачив би зелений
+// тост, замовлення лишалось би необробленим, і помітилось би це днями пізніше
+// — у кращому разі.
+async function setPromOrderStatus({ id, status, cancellationReason, cancellationText }) {
+  const body = { status, ids: [id] };
+
+  if (status === PROM_STATUS.CANCELED) {
+    body.cancellation_reason = cancellationReason;
+
+    if (cancellationText) {
+      body.cancellation_text = cancellationText;
+    }
+  }
+
+  const data = await promPost('/orders/set_status', body);
+  const оброблені = (data && data.processed_ids) || [];
+
+  // Порівняння за числом: id у нас число, а Prom міг би віддати рядок.
+  if (!оброблені.map(Number).includes(Number(id))) {
+    throw new Error(
+      `Prom не змінив статус замовлення #${id}. ` +
+        `Відповідь: ${JSON.stringify(data)}`
+    );
+  }
+
+  return data;
+}
+
+// Передача номера накладної в Prom.
+//
+// ⚠️ Створити накладну через API Prom НЕ МОЖНА — такого методу не існує.
+// Єдиний доставковий ендпоінт приймає вже готовий номер, згенерований поза
+// кабінетом Prom. Тому накладну робимо ми, а сюди віддаємо номер.
+//
+// ⚠️ Це не косметика: за Пром-оплатою зарахування коштів продавцю залежить від
+// того, чи бачить Prom рух посилки. Номер, який не доїхав до Prom, означає
+// гроші, які не доїдуть до власника.
+//
+// Відповідь має власну форму, не схожу на решту API:
+//   успіх  → {status: "success"}
+//   збій   → {status: "error", message, errors: {declaration_id: "…"}}
+async function savePromDeclarationId({ orderId, declarationId }) {
+  const data = await promPost('/delivery/save_declaration_id', {
+    order_id: Number(orderId),
+    declaration_id: String(declarationId),
+    delivery_type: 'nova_poshta',
+  });
+
+  if (!data || data.status !== 'success') {
+    const деталі =
+      (data && data.errors && Object.values(data.errors).join('; ')) ||
+      (data && data.message) ||
+      JSON.stringify(data);
+
+    throw new Error(`Prom не прийняв номер накладної: ${деталі}`);
+  }
+
+  return data;
 }
 
 // Поля, які імпорт має право ПЕРЕЗАПИСУВАТИ на вже наявному замовленні.
@@ -422,6 +579,9 @@ const ОНОВЛЮВАНІ_ПОЛЯ = [
   'promCommissionRefunded',
   'promProducts',
   'promDeclarationNumber',
+  'promUnifiedStatus',
+  'promFreeDelivery',
+  'promPromotion',
   'deliveryType',
   'city',
   'warehouse',
@@ -436,11 +596,33 @@ const ОНОВЛЮВАНІ_ПОЛЯ = [
   'promRaw',
 ];
 
+// Поля, які НЕ можна затирати порожнечею з Prom.
+//
+// ⚠️ Знайдено тестом, і це була б утрата грошей. Послідовність така: ми
+// створюємо накладну в Пошті, зберігаємо номер у себе, віддаємо його в Prom
+// через save_declaration_id — і одразу перечитуємо замовлення, щоб дзеркало
+// не розійшлося. Але Prom у цій відповіді ще віддає declaration_number: null
+// (він його застосовує не миттєво). Дзеркало слухняно записувало цей null
+// поверх нашого номера — і накладна, за яку вже заплачено, зникала без сліду:
+// ні в нас, ні в Prom її потім не знайти.
+//
+// Тому правило: порожнє значення з Prom НЕ перезаписує непорожнє наше. Якщо
+// в Prom номер з'явиться (його виписали в кабінеті) — він приїде й запишеться
+// як звичайно.
+const НЕ_ЗАТИРАТИ_ПОРОЖНІМ = ['promDeclarationNumber'];
+
 function buildPromUpdate(promOrder) {
   const повний = buildOrderFromProm(promOrder);
 
   return ОНОВЛЮВАНІ_ПОЛЯ.reduce((acc, key) => {
-    acc[key] = повний[key];
+    const значення = повний[key];
+
+    // Ключа просто немає в $set — наявне значення лишається недоторканим.
+    if (НЕ_ЗАТИРАТИ_ПОРОЖНІМ.includes(key) && !значення) {
+      return acc;
+    }
+
+    acc[key] = значення;
 
     return acc;
   }, {});
@@ -456,6 +638,8 @@ module.exports = {
   PROM_PAID_STATUSES,
   promClient,
   promGet,
+  promPost,
+  fetchPromOrder,
   toPromDateTime,
   fetchPromOrdersPage,
   parsePromPrice,
@@ -463,6 +647,11 @@ module.exports = {
   mapPromStatus,
   isImportablePromOrder,
   isPromPaymentConfirmed,
+  PROM_CANCELLATION_REASONS,
+  PROM_SETTABLE_STATUSES,
+  PROM_FINAL_STATUSES,
+  setPromOrderStatus,
+  savePromDeclarationId,
   buildOrderFromProm,
   buildPromUpdate,
   ОНОВЛЮВАНІ_ПОЛЯ,

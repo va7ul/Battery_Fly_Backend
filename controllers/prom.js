@@ -1,0 +1,371 @@
+// Дії менеджера над замовленням з Prom.ua.
+//
+// ⚠️ БІЛИЙ СПИСОК, А НЕ ПОСЛАБЛЕННЯ СТОРОЖА. Редагування Prom-замовлення
+// цілим об'єктом (updateOrderById) лишається закритим — 409 там нікуди не
+// подівся. Причина та сама: наступний прохід імпорту за десять хвилин затре
+// будь-яку нашу правку значенням із Prom, і менеджер побачить, що зміна
+// «не зберігається». Тут натомість три вузькі ручки, кожна робить РІВНО одну
+// дію, після якої дзеркало перечитується з Prom.
+//
+// ⚠️ УСПІХ НЕ ДОРІВНЮЄ HTTP 200 — вся перевірка в helpers/prom.js, але варто
+// знати й тут: Prom віддає помилку полем `error` з кодом 200, а set_status
+// мовчки не включає необроблене замовлення в `processed_ids`. Жодна з цих
+// функцій не вважає дію виконаною без підтвердження саме по нашому id.
+//
+// ⚠️ ПОМИЛКА PROM НЕ МІНЯЄ НАШ СТАН. Якщо Prom відмовив — ми не чіпаємо
+// нічого в себе і віддаємо менеджеру його текст. Єдиний виняток описаний у
+// createPromTtn: накладна вже створена в Пошті, і втратити її не можна.
+
+const { Order } = require('../models/order');
+const { Admin } = require('../models/admin');
+const { HttpError, ctrlWrapper } = require('../helpers');
+const {
+  PROM_SOURCE,
+  PROM_STATUS,
+  PROM_SETTABLE_STATUSES,
+  PROM_FINAL_STATUSES,
+  PROM_CANCELLATION_REASONS,
+  setPromOrderStatus,
+  savePromDeclarationId,
+  fetchPromOrder,
+  buildPromUpdate,
+} = require('../helpers/prom');
+const { logManagerJournal, PROM_ДІЇ } = require('../helpers/activities');
+const { getSettings, getMissingSenderFields } = require('../helpers/settings');
+const { створитиНакладнуЗаАдресою } = require('../helpers/ttn');
+const {
+  resolveCityByRef,
+  resolveWarehouseByRef,
+  NovaPoshtaError,
+} = require('../helpers/novaposhta');
+
+// Спосіб оплати Prom, за якого з клієнта ще треба зібрати гроші.
+//
+// ⚠️ Назва приходить від Prom російською і порівнюється як є — це його
+// значення, не наше. Перекладаємо лише для показу в адмінці.
+const PROM_НАКЛАДЕНИЙ = 'Наложенный платеж';
+
+// Хто це і з яким замовленням працює.
+//
+// ⚠️ Перевірка `source === 'prom'` тут обов'язкова в КОЖНІЙ ручці: без неї
+// ці методи стали б другим, непомітним шляхом міняти сайтові замовлення в
+// обхід усієї логіки статусів, складу й листів.
+async function знайти(req) {
+  const { token } = req.user;
+  const admin = await Admin.findOne({ token });
+
+  if (!admin) {
+    throw HttpError(404, 'Not Found');
+  }
+
+  const order = await Order.findOne({ numberOfOrder: req.params.numberOfOrder });
+
+  if (!order) {
+    throw HttpError(404, 'Замовлення не знайдено');
+  }
+
+  if (order.source !== PROM_SOURCE) {
+    throw HttpError(409, 'Ця дія доступна лише для замовлень з Prom');
+  }
+
+  return { order, admin };
+}
+
+// Перечитати замовлення з Prom і оновити дзеркало.
+//
+// ⚠️ Після КОЖНОЇ дії, і саме з Prom, а не «проставити в себе те, що ми
+// щойно надіслали». Prom міг застосувати не все (наприклад, перевести в
+// delivered і заразом закрити оплату), і єдине джерело правди про його стан —
+// він сам.
+//
+// ⚠️ buildPromUpdate — той самий білий список полів, що в імпорті, тож
+// internalNote, isViewed і contactId переживають дію.
+async function дзеркалити(order) {
+  const свіже = await fetchPromOrder(order.promOrderId);
+
+  await Order.updateOne({ _id: order._id }, { $set: buildPromUpdate(свіже) });
+
+  return Order.findById(order._id);
+}
+
+// ─── Зміна статусу ─────────────────────────────────────────────────────────
+
+const setPromStatus = async (req, res) => {
+  const { order, admin } = await знайти(req);
+  const { status } = req.body;
+
+  if (!PROM_SETTABLE_STATUSES.includes(status)) {
+    throw HttpError(
+      400,
+      `Статус «${status}» виставити не можна. Доступні: ${PROM_SETTABLE_STATUSES.join(', ')}`
+    );
+  }
+
+  // ⚠️ Закрите замовлення не чіпаємо. Prom такий виклик, найімовірніше,
+  // проігнорував би мовчки (id просто не потрапив би в processed_ids), і
+  // менеджер отримав би незрозумілу помилку замість зрозумілої відмови.
+  if (PROM_FINAL_STATUSES.includes(order.promStatus)) {
+    throw HttpError(
+      409,
+      `Замовлення вже ${order.promStatus === PROM_STATUS.DELIVERED ? 'виконане' : 'скасоване'} — змінити статус не можна`
+    );
+  }
+
+  await setPromOrderStatus({ id: order.promOrderId, status });
+
+  const оновлене = await дзеркалити(order);
+
+  await logManagerJournal(order._id, 'status', PROM_ДІЇ.status(оновлене.status), admin.login);
+
+  res.status(200).json({ result: оновлене });
+};
+
+// ─── Скасування ────────────────────────────────────────────────────────────
+
+const cancelPromOrder = async (req, res) => {
+  const { order, admin } = await знайти(req);
+  const { reason, text } = req.body;
+
+  const причина = PROM_CANCELLATION_REASONS[reason];
+
+  if (!причина) {
+    throw HttpError(400, 'Оберіть причину скасування зі списку Prom');
+  }
+
+  const пояснення = String(text || '').trim();
+
+  // ⚠️ Перевірка тут, а не лише у формі: адмінка на Netlify викладається
+  // руками й може відставати, а Prom без тексту відмовить — і менеджер
+  // побачить його внутрішню помилку замість зрозумілої вимоги.
+  if (причина.текст && !пояснення) {
+    throw HttpError(400, `Для причини «${причина.підпис}» потрібно додати пояснення`);
+  }
+
+  if (PROM_FINAL_STATUSES.includes(order.promStatus)) {
+    throw HttpError(409, 'Замовлення вже закрите — скасувати його не можна');
+  }
+
+  await setPromOrderStatus({
+    id: order.promOrderId,
+    status: PROM_STATUS.CANCELED,
+    cancellationReason: reason,
+    cancellationText: пояснення || undefined,
+  });
+
+  const оновлене = await дзеркалити(order);
+
+  await logManagerJournal(
+    order._id,
+    'status',
+    PROM_ДІЇ.cancel(причина.підпис, пояснення),
+    admin.login
+  );
+
+  res.status(200).json({ result: оновлене });
+};
+
+// ─── Накладна ──────────────────────────────────────────────────────────────
+
+// Адреса отримувача для Prom-замовлення.
+//
+// ⚠️ Беремо REF-и, а не назви. Prom дає адресу двома формами: людським
+// рядком `delivery_address` («м. Павлоград (Дніпропетровська обл.), м.
+// Павлоград (Дніпропетровська обл.), №11 (до 30 кг на одне місце): просп.
+// Шахтобудівників, 13») і структурою `recipient_address` з city_id та
+// warehouse_id. Перше з довідником Пошти не зіставляється взагалі — пошук за
+// назвою чесно відповів би «відділення не знайдено» на цілком правильну
+// адресу. Другі — це Ref-и, які Пошта розуміє напряму.
+async function адресаProm(order) {
+  const дані = (order.promRaw && order.promRaw.delivery_provider_data) || {};
+  const адреса = дані.recipient_address || {};
+
+  if (!адреса.city_id || !адреса.warehouse_id) {
+    throw HttpError(
+      400,
+      'У замовленні Prom немає кодів міста й відділення Нової Пошти — ' +
+        'випишіть накладну в кабінеті Prom і введіть її номер вручну'
+    );
+  }
+
+  const city = await resolveCityByRef(адреса.city_id);
+  const warehouse = await resolveWarehouseByRef(адреса.warehouse_id);
+
+  return { city, warehouse };
+}
+
+const createPromTtn = async (req, res) => {
+  const { order, admin } = await знайти(req);
+
+  // ⚠️ Друга накладна на те саме замовлення — це друга коробка, за яку хтось
+  // заплатить. Для Prom ми такого сценарію не підтримуємо (посилок у нього
+  // немає), тож відмовляємо голосно, а не створюємо тихо ще одну.
+  if (order.promDeclarationNumber) {
+    throw HttpError(
+      409,
+      `Для цього замовлення вже є накладна ${order.promDeclarationNumber}`
+    );
+  }
+
+  const { method = 'auto', ttn: ручнийTtn } = req.body;
+
+  let номер;
+  let ref = null;
+
+  if (method === 'manual') {
+    номер = String(ручнийTtn || '').trim();
+
+    if (!номер) {
+      throw HttpError(400, 'Введіть номер ТТН');
+    }
+  } else {
+    const settings = await getSettings();
+    const missing = getMissingSenderFields(settings);
+
+    if (missing.length > 0) {
+      throw HttpError(
+        400,
+        `Не заповнено дані відправника в Налаштуваннях: ${missing.join(', ')}`
+      );
+    }
+
+    const positive = (value, label) => {
+      const number = Number(value);
+
+      if (!Number.isFinite(number) || number <= 0) {
+        throw HttpError(400, `${label}: вкажіть число більше за нуль`);
+      }
+
+      return number;
+    };
+
+    const опис = String(req.body.description || '').trim();
+
+    if (!опис) {
+      throw HttpError(400, 'Опис відправлення обовʼязковий');
+    }
+
+    // Контроль оплати — лише для накладеного платежу Prom.
+    //
+    // ⚠️ redeliverySum() з helpers/ttn.js тут НЕ підходить: вона впізнає
+    // накладений платіж за нашим `payment === 'Накладений платіж'` і віднімає
+    // `prepaymentAmount`. У Prom-замовлення payment === 'prom', а передоплати
+    // немає взагалі — суму називає менеджер, і за замовчуванням адмінка
+    // підставляє повну суму замовлення.
+    const наложка = Number(req.body.codAmount);
+    const беремоГроші =
+      order.promPaymentName === PROM_НАКЛАДЕНИЙ &&
+      Number.isFinite(наложка) &&
+      наложка > 0;
+
+    const manual = {
+      weight: positive(req.body.weight, 'Вага'),
+      width: positive(req.body.width, 'Ширина'),
+      length: positive(req.body.length, 'Довжина'),
+      height: positive(req.body.height, 'Висота'),
+      seatsAmount: Math.max(1, Math.trunc(Number(req.body.seatsAmount) || 1)),
+      cost: Math.max(0, Math.round(Number(req.body.cost) || 0)),
+      description: опис,
+      codAmount: беремоГроші ? Math.round(наложка) : 0,
+    };
+
+    const { city, warehouse } = await адресаProm(order);
+
+    try {
+      const створена = await створитиНакладнуЗаАдресою({
+        order,
+        settings,
+        manual,
+        city,
+        warehouse,
+        отримувач: {
+          firstName: order.firstName,
+          lastName: order.lastName,
+          phone: order.tel,
+        },
+      });
+
+      номер = створена.ttn;
+      ref = створена.ttnRef;
+    } catch (error) {
+      if (error instanceof NovaPoshtaError) {
+        throw HttpError(422, error.errors.join('; '));
+      }
+
+      throw error;
+    }
+  }
+
+  // ⚠️ Зберігаємо НЕГАЙНО, до звернення в Prom. Накладна вже існує в Пошті й
+  // коштує грошей; якщо наступний крок упаде, а ми не записали номер — вона
+  // просто загубиться, і ніхто про неї не дізнається.
+  await Order.updateOne(
+    { _id: order._id },
+    {
+      $set: {
+        promDeclarationNumber: номер,
+        promTtnRef: ref,
+        promTtnSource: 'ours',
+      },
+    }
+  );
+
+  await logManagerJournal(order._id, 'ttn', PROM_ДІЇ.ttnСтворено(номер, method), admin.login);
+
+  // ⚠️ Передача номера в Prom — не косметика. За Пром-оплатою зарахування
+  // грошей продавцю залежить від того, чи бачить Prom рух посилки.
+  try {
+    await savePromDeclarationId({ orderId: order.promOrderId, declarationId: номер });
+  } catch (error) {
+    // Накладна є, Prom про неї не знає. Не падаємо: номер уже збережений, і
+    // менеджер має побачити і його, і проблему, і спосіб повторити.
+    await logManagerJournal(
+      order._id,
+      'system',
+      PROM_ДІЇ.ttnНеПередано(номер, error.message),
+      admin.login
+    );
+
+    res.status(200).json({
+      result: await Order.findById(order._id),
+      promAccepted: false,
+      message: `Накладну ${номер} створено, але Prom її не прийняв: ${error.message}`,
+    });
+
+    return;
+  }
+
+  await logManagerJournal(order._id, 'system', PROM_ДІЇ.ttnПередано(номер), admin.login);
+
+  res.status(200).json({ result: await дзеркалити(order), promAccepted: true });
+};
+
+// Повторна передача номера, якщо перша не вдалась.
+const resendPromTtn = async (req, res) => {
+  const { order, admin } = await знайти(req);
+
+  if (!order.promDeclarationNumber) {
+    throw HttpError(400, 'У замовлення ще немає накладної');
+  }
+
+  await savePromDeclarationId({
+    orderId: order.promOrderId,
+    declarationId: order.promDeclarationNumber,
+  });
+
+  await logManagerJournal(
+    order._id,
+    'system',
+    PROM_ДІЇ.ttnПередано(order.promDeclarationNumber),
+    admin.login
+  );
+
+  res.status(200).json({ result: await дзеркалити(order), promAccepted: true });
+};
+
+module.exports = {
+  setPromStatus: ctrlWrapper(setPromStatus),
+  cancelPromOrder: ctrlWrapper(cancelPromOrder),
+  createPromTtn: ctrlWrapper(createPromTtn),
+  resendPromTtn: ctrlWrapper(resendPromTtn),
+  PROM_НАКЛАДЕНИЙ,
+};

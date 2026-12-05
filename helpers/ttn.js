@@ -214,7 +214,74 @@ function buildTtnPayload({
   return payload;
 }
 
+// Створення накладної, коли місто й відділення ВЖЕ знайдені.
+//
+// ⚠️ Винесено сюди, бо шляхів до накладної тепер два, і вони відрізняються
+// РІВНО одним — тим, як знайти адресу:
+//
+//   сайтове замовлення → назвами (місто й відділення зберігає checkout);
+//   замовлення з Prom  → кодами (Prom дає Ref-и Пошти, а його людський рядок
+//                        адреси з довідником не зіставляється).
+//
+// Усе інше — ліміт ваги відділення, контрагент-отримувач, збирання payload,
+// виклик Пошти — однакове, і копіювати його вдруге означало б, що наступна
+// правка дійде лише до одного з двох каналів.
+async function створитиНакладнуЗаАдресою({ order, settings, manual, city, warehouse, отримувач }) {
+  const senderCity = await resolveCityRef(settings.npSender.cityName);
+  const senderWarehouse = await resolveWarehouse(
+    settings.npSender.cityName,
+    settings.npSender.warehouseName
+  );
+
+  // ⚠️ Перевіряємо ліміт САМІ, до звернення до Пошти: її власна відмова
+  // звучить як внутрішній код помилки, і менеджер із неї не зрозуміє, що
+  // треба просто зменшити вагу або змінити відділення.
+  if (warehouse.maxWeight && manual.weight > warehouse.maxWeight) {
+    throw new NovaPoshtaError([
+      `Вага ${manual.weight} кг перевищує ліміт цього відділення (${warehouse.maxWeight} кг). ` +
+        `Це ${warehouse.category === 'Postomat' ? 'поштомат' : 'відділення'}, ` +
+        'оберіть меншу вагу або домовтесь про іншу адресу.',
+    ]);
+  }
+
+  const recipient = await ensureRecipient({
+    firstName: отримувач.firstName,
+    lastName: отримувач.lastName,
+    middleName: отримувач.middleName,
+    phone: отримувач.phone,
+  });
+
+  const payload = buildTtnPayload({
+    order,
+    sender: settings.npSender,
+    senderCity,
+    senderWarehouse,
+    recipient,
+    city,
+    warehouse,
+    manual,
+    recipientPhone: отримувач.phone,
+  });
+
+  const created = await npPost('InternetDocument', 'save', payload);
+  const document = created[0];
+
+  if (!document || !document.IntDocNumber) {
+    throw new NovaPoshtaError(['Нова Пошта не повернула номер ТТН']);
+  }
+
+  return {
+    ttn: document.IntDocNumber,
+    ttnRef: document.Ref || null,
+    cost: document.CostOnSite,
+    estimatedDeliveryDate: document.EstimatedDeliveryDate,
+    serviceType: payload.ServiceType,
+    warehouseCategory: warehouse.category,
+  };
+}
+
 module.exports = {
+  створитиНакладнуЗаАдресою,
   explainRedeliveryRefusal,
   buildOptionsSeat,
   normalizePhone,
