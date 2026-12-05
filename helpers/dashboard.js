@@ -786,7 +786,9 @@ async function aggregateTopCustomers(Order, from, to, wholesaleKeys, limit = 8) 
       },
     },
     { $match: { _id: { $ne: '' } } },
-    { $sort: { totalSum: -1 } },
+    // ⚠️ І тут: при рівних сумах на межі limit склад списку інакше
+    // мінявся б від запиту до запиту.
+    { $sort: { totalSum: -1, _id: 1 } },
     { $limit: limit },
   ]);
 
@@ -887,7 +889,8 @@ async function aggregateRevenueByCategory(Order, from, to) {
         itemsCount: { $sum: toNumber({ $ifNull: ['$cartItems.quantityOrdered', 1] }) },
       },
     },
-    { $sort: { revenue: -1 } },
+    // Той самий запобіжник від довільного порядку при рівних сумах.
+    { $sort: { revenue: -1, _id: 1 } },
     { $limit: 12 },
   ]);
 
@@ -908,7 +911,12 @@ async function aggregatePaymentMethods(Order, from, to) {
         revenue: { $sum: toNumber('$together') },
       },
     },
-    { $sort: { ordersCount: -1 } },
+    // ⚠️ Другий ключ сортування обов'язковий. За однакової кількості
+    // замовлень Mongo віддає групи в довільному порядку, і блок «Способи
+    // оплати» перетасовувався сам собою між оновленнями сторінки — власник
+    // бачив щоразу інший порядок при тих самих числах. Знайдено регресійним
+    // тестом, який порівнює дашборд побайтово.
+    { $sort: { ordersCount: -1, _id: 1 } },
   ]);
 
   return rows.map(row => ({
