@@ -1,5 +1,13 @@
 const { Order } = require('../models/order');
 const { ORDER_STATUS, isTransitionAllowed } = require('../helpers/orderStatus');
+const {
+  PROM_SOURCE,
+  PROM_STATUS,
+  PROM_FINAL_STATUSES,
+  fetchPromOrder,
+  setPromOrderStatus,
+  buildPromUpdate,
+} = require('../helpers/prom');
 const { getTrackingBatch, mapStatusToAction } = require('../helpers/npTracking');
 const { logJournal, АВТО } = require('../helpers/activities');
 const { notifyDeliveryProblem } = require('../helpers/telegram');
@@ -129,6 +137,77 @@ async function обробитиПосилку(order, parcel, tracking) {
   return наслідки;
 }
 
+// Накладна замовлення з Prom.
+//
+// ⚠️ НАВІЩО ЦЕ ВЗАГАЛІ. Prom доводить замовлення до «Виконано» САМ лише там,
+// де тримає гроші: з 81 вручених замовлень із Пром-оплатою чи розстрочкою
+// закриті всі 81, а з 22 офлайнових (накладений платіж, рахунок) — 19.
+// Решта висить у «Принят» після того, як клієнт давно забрав посилку. Для
+// Пром-оплати від статусу залежить зарахування коштів продавцю, тож така
+// тиша коштує грошей. Цей обробник закриває саме цю дірку.
+//
+// ⚠️ Prom-замовлення НЕ мають посилок: товари в promProducts, накладна в
+// promDeclarationNumber. Тому це окремий обробник, а не гілка в
+// обробитиПосилку — спільного в них лише номер, який ми питаємо в Пошти.
+async function обробитиPromНакладну(order, ттн, tracking) {
+  const код = String(tracking.StatusCode || '');
+  const текст = String(tracking.Status || '').trim();
+
+  // Нічого не змінилось — мовчимо, інакше журнал щогодини отримував би той
+  // самий рядок. Та сама логіка, що й у посилок.
+  if (код && код === String(order.promNpStatusCode || '')) {
+    return { змінено: false };
+  }
+
+  order.promNpStatusCode = код;
+  order.promNpStatusText = текст;
+  order.promNpStatusUpdatedAt = new Date();
+  await order.save();
+
+  const { action, hint } = mapStatusToAction(код);
+
+  await logJournal(
+    order._id,
+    'np_status',
+    АВТО.promNpStatus(ттн, `${текст || 'без опису'}${hint ? ` (${hint})` : ''}`)
+  );
+
+  const наслідки = { змінено: true, доставлено: false, повернення: false };
+
+  if (action === 'delivered') {
+    // ⚠️ СПЕРШУ ПИТАЄМО PROM, і лише потім пишемо. Він міг закрити замовлення
+    // сам (для онлайнових оплат так і буде майже завжди), або менеджер міг
+    // скасувати його хвилину тому. set_status наосліп у кращому разі був би
+    // марним запитом, у гіршому — спробою оживити скасоване.
+    const свіже = await fetchPromOrder(order.promOrderId);
+
+    if (PROM_FINAL_STATUSES.includes(свіже.status)) {
+      // Уже закрите — просто вирівнюємо дзеркало, без запису в Prom.
+      await Order.updateOne({ _id: order._id }, { $set: buildPromUpdate(свіже) });
+
+      return наслідки;
+    }
+
+    await setPromOrderStatus({ id: order.promOrderId, status: PROM_STATUS.DELIVERED });
+
+    const після = await fetchPromOrder(order.promOrderId);
+    await Order.updateOne({ _id: order._id }, { $set: buildPromUpdate(після) });
+
+    await logJournal(order._id, 'status', АВТО.promAutoDelivered(ттн));
+    наслідки.доставлено = true;
+  }
+
+  // ⚠️ Повернення статус у Prom НЕ чіпає — як і в сайтових. Що робити з
+  // відмовою, вирішує менеджер: одне повернення оформлюють, інше
+  // передомовляють. Автомат лише голосно про це каже.
+  if (action === 'return' || action === 'error') {
+    наслідки.повернення = action === 'return';
+    await notifyDeliveryProblem(order, hint ? `${текст} — ${hint}` : текст, null);
+  }
+
+  return наслідки;
+}
+
 // Прохід цілком. Повертає підсумок — його ж пише в замок і в лог.
 async function runNpTracking() {
   const взято = await acquireLock(ЗАМОК);
@@ -145,6 +224,10 @@ async function runNpTracking() {
     змінено: 0,
     доставлено: 0,
     повернень: 0,
+    // Скільки замовлень Prom ми закрили в Prom цього проходу — окремо від
+    // сайтових «доставлено», бо це дія в чужій системі.
+    promЗамовлень: 0,
+    promЗакрито: 0,
     невдалихПачок: 0,
     помилок: 0,
   };
@@ -186,9 +269,12 @@ async function runNpTracking() {
 
     підсумок.перевірено = orders.length;
 
-    if (orders.length === 0) {
-      return підсумок;
-    }
+    // ⚠️ Раннього виходу при нулі сайтових замовлень тут БІЛЬШЕ НЕМАЄ.
+    // Він стояв, поки прохід знав лише про посилки; тепер нижче є ще й
+    // замовлення з Prom, і вихід на цьому місці тихо пропускав би їх щоразу,
+    // коли жодна наша коробка не їде. Порожні списки обидві гілки переживають
+    // самі, а спільна перевірка «нема чого питати» стоїть перед запитом до
+    // Пошти.
 
     // ⚠️ Питаємо лише про ті коробки, чий шлях ЩЕ не завершився.
     //
@@ -212,15 +298,37 @@ async function runNpTracking() {
       });
     });
 
-    підсумок.посилок = активні.length;
+    // ⚠️ Замовлення з Prom — ОКРЕМА вибірка, бо посилок у них немає: накладна
+    // лежить у promDeclarationNumber. Беремо лише незакриті в Prom: якщо він
+    // уже каже delivered чи canceled, слати туди нічого, і питати Пошту про
+    // таку коробку теж немає сенсу.
+    const promЗамовлення = await Order.find({
+      source: PROM_SOURCE,
+      promDeclarationNumber: { $nin: [null, ''] },
+      promStatus: { $nin: PROM_FINAL_STATUSES },
+    });
 
-    if (активні.length === 0) {
+    // Той самий відсів, що для посилок: мертві номери й уже отримані.
+    const promАктивні = promЗамовлення.filter(order => {
+      const код = String(order.promNpStatusCode || '');
+
+      return !['2', '3', '9', '10', '11'].includes(код);
+    });
+
+    підсумок.посилок = активні.length + promАктивні.length;
+    підсумок.promЗамовлень = promАктивні.length;
+
+    if (активні.length === 0 && promАктивні.length === 0) {
       return підсумок;
     }
 
-    const { statuses, failedBatches } = await getTrackingBatch(
-      активні.map(({ parcel }) => parcel.ttn)
-    );
+    // ⚠️ ОДНА пачка на обидва джерела. Пошта приймає до 100 номерів за запит,
+    // і робити два окремі походи заради того самого методу — марно витрачати
+    // ліміт, який і так ділять сотні коробок.
+    const { statuses, failedBatches } = await getTrackingBatch([
+      ...активні.map(({ parcel }) => parcel.ttn),
+      ...promАктивні.map(order => order.promDeclarationNumber),
+    ]);
 
     підсумок.невдалихПачок = failedBatches;
 
@@ -254,6 +362,32 @@ async function runNpTracking() {
       }
     }
 
+    for (const order of promАктивні) {
+      const ттн = order.promDeclarationNumber;
+      const tracking = заНомером.get(ключ(ттн));
+
+      if (!tracking) {
+        continue;
+      }
+
+      // ⚠️ try/catch навколо КОЖНОГО замовлення, як і вище: тут усередині ще
+      // й походи в Prom, тож поламатись може більше, а зупиняти через це
+      // решту проходу не можна.
+      try {
+        const наслідки = await обробитиPromНакладну(order, ттн, tracking);
+
+        if (наслідки.змінено) підсумок.змінено += 1;
+        if (наслідки.доставлено) підсумок.promЗакрито += 1;
+        if (наслідки.повернення) підсумок.повернень += 1;
+      } catch (error) {
+        підсумок.помилок += 1;
+        console.error(
+          `[np-tracking] накладна Prom ${ттн} (замовлення №${order.numberOfOrder}) не оброблена:`,
+          error.message
+        );
+      }
+    }
+
     return підсумок;
   } catch (error) {
     підсумок.помилок += 1;
@@ -263,7 +397,11 @@ async function runNpTracking() {
   } finally {
     // ⚠️ finally, а не після return: замок мусить зніматись і тоді, коли прохід
     // упав. Інакше задача мовчала б до закінчення строку давності замка.
-    const рядок = `замовлень ${підсумок.перевірено}, посилок ${підсумок.посилок}, змінено ${підсумок.змінено}, доставлено ${підсумок.доставлено}, повернень ${підсумок.повернень}, помилок ${підсумок.помилок}`;
+    const рядок =
+      `замовлень ${підсумок.перевірено}, посилок ${підсумок.посилок}, ` +
+      `змінено ${підсумок.змінено}, доставлено ${підсумок.доставлено}, ` +
+      `Prom ${підсумок.promЗамовлень}/закрито ${підсумок.promЗакрито}, ` +
+      `повернень ${підсумок.повернень}, помилок ${підсумок.помилок}`;
 
     console.info(`[np-tracking] ${рядок}`);
     await releaseLock(ЗАМОК, рядок);
