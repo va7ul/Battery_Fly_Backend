@@ -15,6 +15,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const { ORDER_STATUS, CARD_ONLINE, MONOPAY_PARTS } = require('./orderStatus');
 const { ACQUIRING_STATUS } = require('./acquiring');
 const { MONOPAY_STATE, MONOPAY_ACTIVE_SUB_STATES } = require('./monopay');
+const { PROM_SOURCE, PROM_PAYMENT_STATUS, PROM_PAID_STATUSES } = require('./prom');
 
 const CANCELLED_STATUS = ORDER_STATUS.CANCELLED;
 
@@ -271,11 +272,27 @@ const CONFIRMED_PAYMENT = {
   ],
 };
 
+// ⚠️ ТІЛЬКИ САЙТОВІ ЗАМОВЛЕННЯ. Додається В КОЖНУ точку входу цього файлу, і
+// це не перестороги заради: замовлення з Prom лежать у тій самій колекції
+// Order, тож будь-яка агрегація без цієї умови почала б рахувати їх разом із
+// сайтовими — тихо, без помилки, просто іншими числами.
+//
+// Власник свідомо вибрав тримати канали окремо: наявні картки лишаються про
+// сайт, а Prom живе у власному блоці (aggregateChannels). Інакше цифри
+// стрибнули б разом з історією з листопада 2025, і стало б неможливо
+// побачити, чи правильно порахував сам імпорт.
+//
+// ⚠️ `$ne: 'prom'`, а НЕ `source: 'site'`. Поле source з'явилось разом з
+// Prom, і в усіх замовлень, створених раніше, його немає взагалі — точна
+// рівність відсікла б усю історію магазину.
+const SITE_ONLY = { source: { $ne: 'prom' } };
+
 // Замовлення періоду, які рахуються ГРОШИМА: виторг, середній чек, виторг по
 // категоріях, по днях, по способах оплати, суми топ-клієнтів.
 const revenueMatch = (from, to) => ({
   createdAt: { $gte: from, $lt: to },
   status: { $ne: CANCELLED_STATUS },
+  ...SITE_ONLY,
   ...CONFIRMED_PAYMENT,
 });
 
@@ -285,6 +302,7 @@ const revenueMatch = (from, to) => ({
 const ordersMatch = (from, to) => ({
   createdAt: { $gte: from, $lt: to },
   status: { $ne: CANCELLED_STATUS },
+  ...SITE_ONLY,
 });
 
 // ─── Пульс ─────────────────────────────────────────────────────────────────
@@ -327,12 +345,111 @@ async function aggregateTotals(Order, from, to) {
   };
 }
 
+// ─── Канал Prom ────────────────────────────────────────────────────────────
+
+// Чи дійшли гроші в замовленні з Prom. Те саме правило, що в helpers/prom.js
+// → isPromPaymentConfirmed, перекладене мовою Mongo.
+//
+// ⚠️ Правило живе у двох місцях, і це свідомо: у JS воно потрібне НА ВХОДІ
+// (вирішити, що писати в базу), у Mongo — НА ВИХОДІ, бо весь цей файл рахує
+// в базі й не тягне замовлення в Node. Два формулювання одного правила — це
+// ризик, що вони розійдуться, тому обидва прогоняються одним тестом на тих
+// самих даних.
+//
+// ⚠️ Ознака оплати — promPaymentStatus, а НЕ статус. На живих даних є
+// замовлення «Доставлено» зі станом `unpaid`: статус у Prom веде менеджер, а
+// стан оплати — платіжка. Рахувати за статусом означало б показати власнику
+// гроші, яких він не отримав, — рівно той баг, який ми вже виправили в
+// CONFIRMED_PAYMENT для сайту.
+const PROM_CONFIRMED_PAYMENT = {
+  $or: [
+    // Онлайнові способи Prom (evopay — «Пром-оплата», rpay_parts —
+    // розстрочка): вирішує виключно стан платіжки.
+    { promPaymentStatus: PROM_PAYMENT_STATUS.PAID_OUT },
+    // Офлайнові («Оплата на счет», «Наложенный платеж») стану не мають
+    // узагалі, і єдина доступна ознака — статус.
+    // ⚠️ `null` у Mongo збігається і з ВІДСУТНІМ полем — саме те, що тут
+    // потрібно: у частини записів поля може не бути.
+    { promPaymentStatus: null, promStatus: { $in: PROM_PAID_STATUSES } },
+  ],
+};
+
+// ⚠️ Скасоване не є виторгом НІКОЛИ, навіть якщо платіжка встигла показати
+// paid_out. Тому status перевіряється окремо, ПОРУЧ із ознакою оплати, а не
+// замість неї — так само, як у сайтовому revenueMatch.
+const promRevenueMatch = (from, to) => ({
+  source: PROM_SOURCE,
+  createdAt: { $gte: from, $lt: to },
+  status: { $ne: CANCELLED_STATUS },
+  ...PROM_CONFIRMED_PAYMENT,
+});
+
+// Замовлення Prom ШТУКАМИ: усі, крім скасованих, — та сама основа, що й у
+// сайтовій картці «Замовлень».
+const promOrdersMatch = (from, to) => ({
+  source: PROM_SOURCE,
+  createdAt: { $gte: from, $lt: to },
+  status: { $ne: CANCELLED_STATUS },
+});
+
+// Канал Prom за період: виторг, комісія Prom і чистий дохід.
+//
+// ⚠️ Комісія рахується по ТОМУ Ж набору, що й виторг. Інакше чистий дохід
+// вийшов би різницею двох різних вибірок: комісія за скасовані замовлення
+// з'їдала б гроші, яких у виторзі немає.
+//
+// ⚠️ Повернену комісію (`promCommissionRefunded`) не віднімаємо — Prom її вже
+// віддав. У живих даних прапорець стоїть рівно у скасованих (91 із 91), тож
+// у виторг вони й так не входять; умова тут — на випадок, коли Prom поставить
+// його деінде.
+async function aggregatePromChannel(Order, from, to) {
+  const [[revenueRow], [countRow]] = await Promise.all([
+    Order.aggregate([
+      { $match: promRevenueMatch(from, to) },
+      {
+        $group: {
+          _id: null,
+          revenue: { $sum: toNumber('$together') },
+          commission: {
+            $sum: {
+              $cond: [
+                { $eq: ['$promCommissionRefunded', true] },
+                0,
+                toNumber('$promCommission'),
+              ],
+            },
+          },
+          count: { $sum: 1 },
+        },
+      },
+    ]),
+    Order.aggregate([
+      { $match: promOrdersMatch(from, to) },
+      { $group: { _id: null, count: { $sum: 1 } } },
+    ]),
+  ]);
+
+  const revenue = revenueRow ? revenueRow.revenue : 0;
+  const commission = revenueRow ? Math.round(revenueRow.commission) : 0;
+  const paidOrdersCount = revenueRow ? revenueRow.count : 0;
+
+  return {
+    revenue,
+    ordersCount: countRow ? countRow.count : 0,
+    paidOrdersCount,
+    commission,
+    // Те, що магазин справді залишає собі з каналу.
+    netRevenue: revenue - commission,
+    avgCheck: paidOrdersCount ? Math.round(revenue / paidOrdersCount) : 0,
+  };
+}
+
 // Середній час обробки. Період міряємо по ДАТІ ДОСТАВКИ, а не створення:
 // показник відповідає на питання «як швидко ми віддаємо замовлення зараз».
 // Замовлення без deliveredAt (доставлені до появи поля) не враховуються.
 async function aggregateProcessingTime(Order, from, to) {
   const [row] = await Order.aggregate([
-    { $match: { deliveredAt: { $ne: null, $gte: from, $lt: to } } },
+    { $match: { ...SITE_ONLY, deliveredAt: { $ne: null, $gte: from, $lt: to } } },
     {
       $group: {
         _id: null,
@@ -362,7 +479,7 @@ async function aggregateStuckOrders(Order) {
   const threshold = new Date(Date.now() - STUCK_AFTER_HOURS * 60 * 60 * 1000);
 
   return Order.aggregate([
-    { $match: { status: ORDER_STATUS.NEW, createdAt: { $lt: threshold } } },
+    { $match: { ...SITE_ONLY, status: ORDER_STATUS.NEW, createdAt: { $lt: threshold } } },
     { $sort: { createdAt: 1 } },
     { $limit: 20 },
     {
@@ -394,6 +511,7 @@ async function aggregateUnpaidOnline(Order) {
   return Order.aggregate([
     {
       $match: {
+        ...SITE_ONLY,
         payment: 'card_online',
         status: { $ne: CANCELLED_STATUS },
         createdAt: { $lt: threshold },
@@ -441,7 +559,7 @@ async function aggregateLowStock(Product, ProductZbirky) {
 // і блок мовчки переставав би показувати частину замовлень.
 async function aggregateOrdersInWork(Order, limit = 15) {
   return Order.aggregate([
-    { $match: { status: { $nin: [ORDER_STATUS.DELIVERED, ORDER_STATUS.CANCELLED] } } },
+    { $match: { ...SITE_ONLY, status: { $nin: [ORDER_STATUS.DELIVERED, ORDER_STATUS.CANCELLED] } } },
     { $sort: { createdAt: -1 } },
     { $limit: limit },
     {
@@ -493,7 +611,7 @@ const WHOLESALE_WINDOW_DAYS = 30;
 // одного клієнта — десятки, тож квадратична перевірка тут безпечна.
 async function aggregateWholesaleCustomers(Order, from, to) {
   const rows = await Order.aggregate([
-    { $match: { status: { $ne: CANCELLED_STATUS } } },
+    { $match: { ...SITE_ONLY, status: { $ne: CANCELLED_STATUS } } },
     {
       $group: {
         _id: CUSTOMER_KEY,
@@ -686,7 +804,7 @@ async function aggregateTopCustomers(Order, from, to, wholesaleKeys, limit = 8) 
 // Нові (перше в житті замовлення потрапило в цей період) проти повторних.
 async function aggregateNewVsReturning(Order, from, to) {
   const rows = await Order.aggregate([
-    { $match: { status: { $ne: CANCELLED_STATUS } } },
+    { $match: { ...SITE_ONLY, status: { $ne: CANCELLED_STATUS } } },
     {
       $group: {
         _id: CUSTOMER_KEY,
@@ -823,6 +941,7 @@ module.exports = {
   resolvePeriod,
   percentChange,
   aggregateTotals,
+  aggregatePromChannel,
   aggregateProcessingTime,
   aggregateStuckOrders,
   aggregateUnpaidOnline,

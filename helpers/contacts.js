@@ -15,7 +15,10 @@ const { normalizePhone } = require('./phone');
 // ⚠️ Пошук ТІЛЬКИ за нормалізованими цифрами (`phones.digits`). Той самий
 // номер лежить у базі в кількох виглядах, і порівняння рядків завело б
 // дублікат клієнта на кожен новий формат.
-async function findOrCreateContactForOrder({ tel, firstName, lastName, email }) {
+// ⚠️ `type` — лише для НОВОГО клієнта. Наявного не переписуємо: тип каже, як
+// клієнт з'явився вперше, і перетирати його каналом останнього замовлення
+// означало б втратити саме ту інформацію, заради якої поле існує.
+async function findOrCreateContactForOrder({ tel, firstName, lastName, email, type = 'site' }) {
   const digits = normalizePhone(tel);
 
   // Без телефону прив'язувати нема за чим: ім'я не унікальне, а склеїти двох
@@ -38,7 +41,7 @@ async function findOrCreateContactForOrder({ tel, firstName, lastName, email }) 
     name: name || `Клієнт ${digits}`,
     phones: [{ number: tel, digits, isPrimary: true }],
     email: email || '',
-    type: 'site',
+    type,
     kind: 'retail',
   });
 }
