@@ -1196,6 +1196,8 @@ const getDashboard = async (req, res) => {
     revenueByCategory,
     paymentMethods,
     revenueByDay,
+    promChannel,
+    prevPromChannel,
   ] = await Promise.all([
     dashboard.aggregateTotals(Order, range.from, range.to),
     dashboard.aggregateTotals(Order, range.previous.from, range.previous.to),
@@ -1210,6 +1212,8 @@ const getDashboard = async (req, res) => {
     dashboard.aggregateRevenueByCategory(Order, range.from, range.to),
     dashboard.aggregatePaymentMethods(Order, range.from, range.to),
     dashboard.aggregateRevenueByDay(Order, range.from, range.to),
+    dashboard.aggregatePromChannel(Order, range.from, range.to),
+    dashboard.aggregatePromChannel(Order, range.previous.from, range.previous.to),
   ]);
 
   // Оптовість — статус клієнта, а не властивість періоду, тож один і той
@@ -1260,6 +1264,40 @@ const getDashboard = async (req, res) => {
           value: processing.hours,
           count: processing.count,
           change: dashboard.percentChange(processing.hours, prevProcessing.hours),
+        },
+      },
+      // Канали продажу. ⚠️ Сайтові числа беруться з ТИХ САМИХ totals, що й
+      // картки пульсу вище, а не рахуються вдруге: два запити на одне число
+      // рано чи пізно розійшлись би, і власник побачив би в пульсі одне, а в
+      // розбивці каналів інше — без жодного способу зрозуміти, яке правильне.
+      //
+      // ⚠️ У Prom є комісія й чистий дохід, у сайту їх немає — це не
+      // забутий нуль, а різна природа каналу: платформа бере свій відсоток,
+      // власний сайт — ні.
+      channels: {
+        site: {
+          revenue: totals.revenue,
+          ordersCount: totals.ordersCount,
+          paidOrdersCount: totals.paidOrdersCount,
+          avgCheck: totals.avgCheck,
+          revenueChange: dashboard.percentChange(totals.revenue, prevTotals.revenue),
+          ordersChange: dashboard.percentChange(totals.ordersCount, prevTotals.ordersCount),
+        },
+        prom: {
+          revenue: promChannel.revenue,
+          ordersCount: promChannel.ordersCount,
+          paidOrdersCount: promChannel.paidOrdersCount,
+          avgCheck: promChannel.avgCheck,
+          commission: promChannel.commission,
+          netRevenue: promChannel.netRevenue,
+          revenueChange: dashboard.percentChange(
+            promChannel.revenue,
+            prevPromChannel.revenue
+          ),
+          ordersChange: dashboard.percentChange(
+            promChannel.ordersCount,
+            prevPromChannel.ordersCount
+          ),
         },
       },
       alerts: {
