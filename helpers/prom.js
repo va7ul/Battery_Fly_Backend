@@ -1,0 +1,469 @@
+// Читання замовлень із Prom.ua.
+//
+// ФАЗА 1 — ДЗЕРКАЛО, І ТІЛЬКИ ЧИТАННЯ. Статус і стан оплати беруться з Prom як
+// є, наша логіка статусів до них не застосовується, у Prom не пишеться нічого.
+// Тут свідомо немає жодної функції, яка міняла б щось на боці Prom: зміна
+// статусів і повернення — Фаза 2, і доти навіть можливості помилитись бути не
+// має.
+//
+// ⚠️ Публічної документації Prom API не існує — усе нижче звірено з ЖИВИМИ
+// відповідями на 200 реальних замовленнях. Де поведінка неочевидна, у
+// коментарі сказано, що саме спостерігалось, щоб наступний читач не мусив
+// повторювати ту саму розвідку.
+
+const axios = require('axios');
+
+const { ORDER_STATUS } = require('./orderStatus');
+
+const PROM_BASE_URL = 'https://my.prom.ua/api/v1';
+
+// Значення поля `payment` у наших замовленнях, що приїхали з Prom.
+//
+// ⚠️ Власний слаг, а НЕ наші 'card_online' / 'monopay_parts'. Поле `payment`
+// у нас одночасно керує ланцюжком статусів (helpers/orderStatus.js) і тим, чи
+// рахуються гроші виторгом (helpers/dashboard.js). Підставити туди
+// 'monopay_parts' для розстрочки Prom означало б, що дашборд піде шукати
+// monopayState, якого в Prom-замовленні не буде ніколи, — і весь канал тихо
+// випав би з виторгу.
+const PROM_PAYMENT = 'prom';
+
+// Значення поля `source`. Сайтові замовлення лишаються 'site' (default у
+// моделі), і наявні записи, у яких поля немає взагалі, теж вважаються сайтом.
+const PROM_SOURCE = 'prom';
+
+// Власний клієнт, а не глобальний axios: у controllers/orders.js глобальному
+// axios прописаний baseURL Нової Пошти. Та сама причина, що й у
+// helpers/telegram.js і helpers/monopay.js.
+const promClient = axios.create({
+  baseURL: process.env.PROM_BASE_URL || PROM_BASE_URL,
+  timeout: 20000,
+});
+
+// ─── Словники Prom ─────────────────────────────────────────────────────────
+
+// Статуси замовлення. ЗАКРИТИЙ перелік із шести ключів — перевірено перебором:
+// на будь-яке інше значення ?status= Prom відповідає «Incorrect status value».
+//
+// ⚠️ Окремого ендпоінта «список статусів компанії» в API НЕМАЄ (перебрано
+// вісім варіантів шляху, усі 404), і кастомних статусів Prom не дає. Тож цей
+// словник — не кеш, а єдине джерело: розширити його можна лише тоді, коли
+// Prom розширить сам enum.
+const PROM_STATUS = {
+  PENDING: 'pending',
+  RECEIVED: 'received',
+  PAID: 'paid',
+  DELIVERED: 'delivered',
+  CANCELED: 'canceled',
+  DRAFT: 'draft',
+};
+
+// Стан ОПЛАТИ — окрема вісь від статусу замовлення, рівно як у нас
+// acquiringStatus окремо від status.
+//
+// ⚠️ Приходить лише для способів, де гроші йдуть через Prom: 'evopay'
+// («Пром-оплата») і 'rpay_parts' (розстрочка Prom). Для «Оплата на счет» і
+// «Наложенный платеж» payment_data === null — і це НОРМА, а не збій: там
+// гроші поза Prom, і стану в нього взятись нізвідки.
+const PROM_PAYMENT_STATUS = {
+  PAID_OUT: 'paid_out',
+  UNPAID: 'unpaid',
+  REFUNDED: 'refunded',
+};
+
+// Статуси, у яких гроші вважаються отриманими, КОЛИ стану оплати немає взагалі
+// (офлайнові способи). Для онлайнових вирішує payment_data — див.
+// isPromPaymentConfirmed.
+const PROM_PAID_STATUSES = [PROM_STATUS.PAID, PROM_STATUS.DELIVERED];
+
+// Статус Prom → наш підпис.
+//
+// ⚠️ 'Відправлено' тут немає і бути не може: у Prom такого статусу не існує
+// взагалі. Факт відправки видно лише з delivery_provider_data (номер накладної
+// + unified_status), а не зі status, тож замовлення стрибає з «Оплачено»
+// одразу в «Доставлено».
+//
+// ⚠️ status_name, який Prom присилає поруч, РОСІЙСЬКОЮ («Выполнен», «Отменен»).
+// Показуємо виключно наш підпис із цієї мапи; сирий ключ зберігаємо в
+// promStatus, сиру назву — ні.
+const STATUS_MAP = {
+  [PROM_STATUS.PENDING]: ORDER_STATUS.NEW,
+  // «Принят» — менеджер Prom підтвердив замовлення, але це ще не гроші. Наше
+  // «Оплачено» тут було б брехнею, тож теж «Нове».
+  [PROM_STATUS.RECEIVED]: ORDER_STATUS.NEW,
+  [PROM_STATUS.PAID]: ORDER_STATUS.PAID,
+  [PROM_STATUS.DELIVERED]: ORDER_STATUS.DELIVERED,
+  [PROM_STATUS.CANCELED]: ORDER_STATUS.CANCELLED,
+  // DRAFT свідомо відсутній: чернетки не імпортуються взагалі (див.
+  // isImportablePromOrder), і давати їм підпис означало б натякати, що вони
+  // колись опиняться в списку.
+};
+
+function mapPromStatus(statusKey) {
+  // Невідомий ключ → «Нове». Prom може додати статус у свій enum без
+  // попередження, і замовлення в такому разі мусить приїхати менеджеру
+  // видимим, а не зникнути чи покласти прохід.
+  return STATUS_MAP[statusKey] || ORDER_STATUS.NEW;
+}
+
+// Чернетку не імпортуємо: в кабінеті Prom це ще не замовлення.
+function isImportablePromOrder(promOrder) {
+  return Boolean(promOrder) && promOrder.status !== PROM_STATUS.DRAFT;
+}
+
+// ─── Формати ───────────────────────────────────────────────────────────────
+
+// Prom віддає гроші РЯДКОМ з нерозривним пробілом: "16 540 грн".
+//
+// ⚠️ Саме U+00A0, а не звичайний пробіл — Number("16 540 грн") дає NaN на
+// обох, але прибирати треба обидва. Трапляється і U+202F (вузький нерозривний),
+// тому ріжемо будь-який пробільний символ, а не конкретний.
+//
+// ⚠️ Повертає 0, а не NaN: це число йде в `together`, по якому рахується
+// виторг. NaN доїхав би до бази і зробив би весь дашборд NaN — одне зіпсоване
+// значення поклало б усі числа, а не одне замовлення.
+function parsePromPrice(value) {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : 0;
+  }
+
+  if (!value) {
+    return 0;
+  }
+
+  const cleaned = String(value)
+    // усі пробільні, зокрема NBSP і вузький NBSP
+    .replace(/[\s\u00A0\u202F]/g, '')
+    // десятковий роздільник у Prom — кома
+    .replace(',', '.')
+    // решта (літери «грн», символи валюти) — геть
+    .replace(/[^\d.]/g, '');
+
+  const number = Number.parseFloat(cleaned);
+
+  return Number.isFinite(number) ? number : 0;
+}
+
+// Комісія Prom приходить рядком ("1636.80") всередині cpa_commission — на
+// відміну від delivery_cost, який число. Той самий парсер підходить: точка тут
+// уже десяткова, а зайвих символів немає.
+function parsePromCommission(cpaCommission) {
+  if (!cpaCommission) {
+    return null;
+  }
+
+  const amount = parsePromPrice(cpaCommission.amount);
+
+  // 0 і «немає даних» — різні речі, і null чесніший: нуль у звіті читався б як
+  // «Prom не взяв комісії», а не як «ми її не знаємо».
+  return amount > 0 ? amount : null;
+}
+
+// ─── Чи дійшли гроші ───────────────────────────────────────────────────────
+
+// ⚠️ ГОЛОВНЕ ПРАВИЛО ВИТОРГУ КАНАЛУ, і воно НЕ таке, як здається на перший
+// погляд.
+//
+// Спокусливо вважати грошима все, що в статусі paid/delivered. На живих даних
+// це дає неправду: знайшлось замовлення delivered зі станом оплати unpaid, і
+// ще чотири canceled з refunded. Тобто статус у Prom веде менеджер, а стан
+// оплати — платіжка, і вони розходяться так само, як у нас розходяться
+// робочий status і acquiringStatus.
+//
+// Це рівно той баг, який ми вже виправили на сайті (див. CONFIRMED_PAYMENT у
+// helpers/dashboard.js): невдала розстрочка лишалась у виторзі, бо не була
+// скасована. Повторювати його в другому каналі не будемо.
+//
+// Порядок перевірок навмисний:
+//   1. скасоване й чернетка — не гроші НІКОЛИ, яким би не був payment_data;
+//   2. є стан оплати — вирішує ВИКЛЮЧНО він (unpaid і refunded не гроші);
+//   3. стану немає (рахунок, накладений платіж) — лишається статус, бо іншої
+//      ознаки в Prom просто не існує.
+function isPromPaymentConfirmed(promOrder) {
+  if (!promOrder) {
+    return false;
+  }
+
+  const { status } = promOrder;
+
+  if (status === PROM_STATUS.CANCELED || status === PROM_STATUS.DRAFT) {
+    return false;
+  }
+
+  const paymentStatus = promOrder.payment_data && promOrder.payment_data.status;
+
+  if (paymentStatus) {
+    return paymentStatus === PROM_PAYMENT_STATUS.PAID_OUT;
+  }
+
+  return PROM_PAID_STATUSES.includes(status);
+}
+
+// ─── Запити ────────────────────────────────────────────────────────────────
+
+// ⚠️ Токен читається НА ВИКЛИК, а не при завантаженні модуля. require цього
+// файлу трапляється раніше, ніж dotenv встигає прочитати .env у частині
+// сценаріїв (тести, скрипти), і зафіксований при імпорті undefined дав би
+// 401 без жодного натяку на причину.
+function getToken() {
+  const token = process.env.PROM_API_TOKEN;
+
+  if (!token) {
+    throw new Error('PROM_API_TOKEN не заданий — імпорт із Prom неможливий');
+  }
+
+  return token;
+}
+
+// ⚠️ Prom повідомляє про невалідний запит ПОЛЕМ `error` у тілі з кодом HTTP
+// 200. Перевірено: ?status=невідоме повертає 200 і {"error": "Incorrect status
+// value"}. Покладатись на код статусу тут не можна — без цієї перевірки
+// помилковий запит виглядав би як «нуль замовлень», і прохід тихо не робив би
+// нічого.
+async function promGet(path, params = {}) {
+  const { data } = await promClient.get(path, {
+    params,
+    headers: {
+      Authorization: `Bearer ${getToken()}`,
+      Accept: 'application/json',
+    },
+  });
+
+  if (data && data.error) {
+    throw new Error(`Prom API: ${data.error}`);
+  }
+
+  return data;
+}
+
+// Стеля limit у Prom — 100. Просили 300, отримали 100, без жодної помилки.
+const PROM_PAGE_LIMIT = 100;
+
+// ⚠️ Prom приймає ЛИШЕ наївний datetime 'YYYY-MM-DDTHH:MM:SS'. Перевірено
+// живими запитами: toISOString() (з мілісекундами і 'Z'), варіант із 'Z' без
+// мілісекунд і варіант зі зміщенням '+00:00' — усі три відкидаються як
+// «Incorrect datetime format». Приймаються лише наївний ISO, наївний з
+// пробілом замість 'T' і сама дата.
+//
+// ⚠️ Наївний час Prom читає ЯК UTC — зміряно бінарним пошуком межі фільтра на
+// реальних замовленнях: для трьох із чотирьох межа зійшлася з їхнім
+// date_modified із точністю до секунд.
+//
+// ⚠️ І найважливіше: цю помилку формату Prom віддає з HTTP 200 у полі `error`.
+// Без перевірки в promGet крон щопроходу отримував би «нуль замовлень» і
+// виглядав би цілком здоровим.
+function toPromDateTime(value) {
+  return new Date(value).toISOString().slice(0, 19);
+}
+
+// Сторінка замовлень. Пагінація КУРСОРНА: у відповіді лише {orders}, ні total,
+// ні next — наступна сторінка береться через last_id останнього запису.
+async function fetchPromOrdersPage({ lastId, lastModifiedFrom, limit = PROM_PAGE_LIMIT }) {
+  const params = { limit };
+
+  if (lastId) {
+    params.last_id = lastId;
+  }
+
+  // ⚠️ last_modified_from, а не date_from. date_from фільтрує за датою
+  // СТВОРЕННЯ, тож зміна статусу в старому замовленні (а саме її дзеркалимо)
+  // під такий фільтр не потрапила б ніколи.
+  if (lastModifiedFrom) {
+    params.last_modified_from = toPromDateTime(lastModifiedFrom);
+  }
+
+  const data = await promGet('/orders/list', params);
+
+  return Array.isArray(data.orders) ? data.orders : [];
+}
+
+// ─── Складання нашого замовлення ───────────────────────────────────────────
+
+function fullName(promOrder) {
+  const client = promOrder.client || {};
+  const recipient = promOrder.delivery_recipient || {};
+
+  const first = client.first_name || promOrder.client_first_name || recipient.first_name || '';
+  const last = client.last_name || promOrder.client_last_name || recipient.last_name || '';
+
+  return { first, last };
+}
+
+// Місто й «відділення» для показу в картці.
+//
+// ⚠️ Назви відділення Prom не віддає — у recipient_address лежить лише
+// warehouse_id (UUID). Людиночитний рядок є тільки один, delivery_address, і
+// саме він їде в warehouse: менеджеру потрібна адреса, а не UUID.
+function деЗабирати(promOrder) {
+  const address = (promOrder.delivery_provider_data || {}).recipient_address || {};
+
+  return {
+    city: address.city_name || '—',
+    warehouse: promOrder.delivery_address || address.city_name || '—',
+  };
+}
+
+// Позиції Prom «ЯК Є».
+//
+// ⚠️ Складаються в promProducts, а НЕ в cartItems. cartItems — строгий
+// контракт нашої картки й складу: там codeOfGood, capacityKey, герметизація,
+// холдер, quantityOrdered. Нічого з цього в Prom немає — external_id порожній
+// у 200 замовленнях з 200, а sku збігається з нашим codeOfGood 1 раз із 39.
+// Підкласти туди здогад означало б зламати адмінку й залишки; порожній
+// cartItems чесніший. Прив'язка до каталогу — Фаза 3.
+function buildPromProducts(promOrder) {
+  return (promOrder.products || []).map(product => ({
+    name: product.name || '',
+    sku: product.sku || '',
+    // quantity у Prom — float (1.0, 2.0, 50.0), лишаємо числом як є.
+    quantity: Number(product.quantity) || 0,
+    price: parsePromPrice(product.price),
+    total: parsePromPrice(product.total_price),
+    image: product.image || '',
+    url: product.url || '',
+    promProductId: product.id || null,
+  }));
+}
+
+// Повний об'єкт нашого замовлення з замовлення Prom.
+//
+// ⚠️ numberOfOrder = id Prom рядком. Менеджер бачить ТОЙ САМИЙ номер, що в
+// кабінеті Prom, і наш лічильник NumberOfOrders лишається недоторканим — що
+// важливо ще й тому, що він працює через «прочитати → додати → записати» і
+// паралельний прохід крона зіткнувся б на ньому з живим чекаутом.
+//
+// ⚠️ createdAt задається ЯВНО — датою створення в Prom, а не моментом імпорту.
+// Перевірено в джерелі Mongoose 8
+// (lib/helpers/timestamps/setupTimestamps.js: `if (createdAt && !this.get(createdAt))`):
+// передане значення шанується, автоматика його не перетирає. Без цього вся
+// історія з квітня злетілась би в дату першого проходу, і дашборд за
+// періодами разом із сортуванням списку за датою показували б дурницю.
+function buildOrderFromProm(promOrder) {
+  const { first, last } = fullName(promOrder);
+  const { city, warehouse } = деЗабирати(promOrder);
+  const promStatus = promOrder.status;
+  const сума = parsePromPrice(promOrder.full_price);
+  const providerData = promOrder.delivery_provider_data || {};
+
+  return {
+    source: PROM_SOURCE,
+    promOrderId: promOrder.id,
+    numberOfOrder: String(promOrder.id),
+    payment: PROM_PAYMENT,
+
+    status: mapPromStatus(promStatus),
+    promStatus,
+    promPaymentStatus: (promOrder.payment_data && promOrder.payment_data.status) || null,
+    promPaymentName: (promOrder.payment_option && promOrder.payment_option.name) || null,
+
+    promCommission: parsePromCommission(promOrder.cpa_commission),
+    promCommissionRefunded: Boolean(
+      promOrder.cpa_commission && promOrder.cpa_commission.is_refunded
+    ),
+
+    firstName: first || '—',
+    lastName: last || '—',
+    // ⚠️ Пошти немає у 170 замовленнях із 200 — у Prom це необов'язкове поле.
+    // Порожній рядок, а не вигаданий placeholder: фальшива адреса поїхала б у
+    // CRM і могла б склеїти клієнта з чужим акаунтом.
+    email: promOrder.email || '',
+    tel: promOrder.phone || (promOrder.client || {}).phone || '',
+    comment: promOrder.client_notes || '',
+
+    total: сума,
+    together: сума,
+    // Знижок Prom у вибірці немає жодної (discount, special_offer_discount,
+    // price_with_special_offer — null у 200 з 200), але поля в нашій моделі
+    // обов'язкові, тож ставимо нулі явно.
+    promoCodeDiscount: 0,
+    discountValue: 0,
+
+    cartItems: [],
+    promProducts: buildPromProducts(promOrder),
+
+    deliveryType: (promOrder.delivery_option && promOrder.delivery_option.name) || '—',
+    city,
+    warehouse,
+
+    // ⚠️ Номер накладної ПОКАЗУЄМО, але в parcels не кладемо. Накладною керує
+    // Prom, і варто їй потрапити в parcels — наш крон трекінгу почне її
+    // опитувати, міняти статуси й писати в журнал про посилку, якої ми не
+    // створювали.
+    promDeclarationNumber: providerData.declaration_number || null,
+
+    createdAt: new Date(promOrder.date_created),
+    // Дата доставки потрібна лише «часу обробки» на дашборді, а той рахується
+    // по сайтових замовленнях. Ставимо все одно — щоб поле не брехало, коли
+    // канал колись туди ввійде.
+    deliveredAt:
+      promStatus === PROM_STATUS.DELIVERED && promOrder.date_modified
+        ? new Date(promOrder.date_modified)
+        : null,
+
+    // Сирий об'єкт цілком: тут лежить і причина скасування (cancellation —
+    // російською, тому окремим полем її не показуємо), і utm, і комісія
+    // prosale. Розбирати це все наперед немає потреби, а втратити — шкода.
+    promRaw: promOrder,
+  };
+}
+
+// Поля, які імпорт має право ПЕРЕЗАПИСУВАТИ на вже наявному замовленні.
+//
+// ⚠️ Список білий, а не чорний, і це принципово. internalNote, isViewed,
+// contactId — НАШІ: примітку написав менеджер, «переглянуто» він натиснув,
+// клієнта CRM прив'язали ми. Прохід крона кожні десять хвилин затирав би все
+// це наново, і робота менеджера зникала б без слідів. Брати «усе, що зібрав
+// buildOrderFromProm» було б саме такою поведінкою.
+const ОНОВЛЮВАНІ_ПОЛЯ = [
+  'status',
+  'promStatus',
+  'promPaymentStatus',
+  'promPaymentName',
+  'promCommission',
+  'promCommissionRefunded',
+  'promProducts',
+  'promDeclarationNumber',
+  'deliveryType',
+  'city',
+  'warehouse',
+  'total',
+  'together',
+  'comment',
+  'firstName',
+  'lastName',
+  'email',
+  'tel',
+  'deliveredAt',
+  'promRaw',
+];
+
+function buildPromUpdate(promOrder) {
+  const повний = buildOrderFromProm(promOrder);
+
+  return ОНОВЛЮВАНІ_ПОЛЯ.reduce((acc, key) => {
+    acc[key] = повний[key];
+
+    return acc;
+  }, {});
+}
+
+module.exports = {
+  PROM_BASE_URL,
+  PROM_PAGE_LIMIT,
+  PROM_PAYMENT,
+  PROM_SOURCE,
+  PROM_STATUS,
+  PROM_PAYMENT_STATUS,
+  PROM_PAID_STATUSES,
+  promClient,
+  promGet,
+  toPromDateTime,
+  fetchPromOrdersPage,
+  parsePromPrice,
+  parsePromCommission,
+  mapPromStatus,
+  isImportablePromOrder,
+  isPromPaymentConfirmed,
+  buildOrderFromProm,
+  buildPromUpdate,
+  ОНОВЛЮВАНІ_ПОЛЯ,
+};

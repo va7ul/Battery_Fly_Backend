@@ -42,9 +42,15 @@ const contactSchema = new Schema(
     email: { type: String, default: '', trim: true },
 
     // ТИП — як клієнт з'явився. Не плутати з видом нижче.
+    //
+    // ⚠️ 'prom' — покупець, уперше побачений в імпорті з Prom.ua. Тип каже
+    // лише про ПЕРШУ появу: той, хто потім замовить на сайті, лишиться 'prom',
+    // бо findOrCreateContactForOrder склеює за нормалізованим телефоном і
+    // наявного клієнта не переписує. Це навмисно — інакше тип стрибав би від
+    // каналу останнього замовлення й не означав би нічого.
     type: {
       type: String,
-      enum: ['site', 'manual'],
+      enum: ['site', 'manual', 'prom'],
       default: 'site',
       index: true,
     },

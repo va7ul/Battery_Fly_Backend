@@ -40,10 +40,13 @@ const { normalizePhone, toUaPhone } = require('../helpers/phone');
 const { getTrackingBatch } = require('../helpers/npTracking');
 const { CronLock } = require('../models/cronLock');
 const { ЗАМОК: ЗАМОК_ТРЕКІНГУ } = require('../jobs/npTrackingJob');
+const { runPromImport, ЗАМОК: ЗАМОК_PROM } = require('../jobs/promImportJob');
 const {
   РОЗКЛАД: РОЗКЛАД_ТРЕКІНГУ,
+  РОЗКЛАД_PROM,
   ЧАСОВИЙ_ПОЯС: ЧАСОВИЙ_ПОЯС_ТРЕКІНГУ,
 } = require('../jobs/scheduler');
+const { PROM_SOURCE } = require('../helpers/prom');
 const {
   getFulfillment,
   перевіритиПозиції,
@@ -472,7 +475,16 @@ const getOrders = async (req, res) => {
     throw HttpError(404, 'Not Found');
   }
 
-        const orders = await Order.find({}).sort({ numberOfOrder: -1 });
+        // ⚠️ Сортування за ДАТОЮ, а не за номером. numberOfOrder — рядок, і
+        // поки номери були шестизначними, порядок випадково збігався з
+        // хронологією. Номер замовлення з Prom — це його власний id на дев'ять
+        // цифр, тож при рядковому порівнянні «444225376» більше за будь-яке
+        // «100501» назавжди, і весь канал залип би вгорі списку.
+        //
+        // ⚠️ Другий ключ — щоб порядок був визначений для записів без
+        // createdAt (якщо такі є в найстарішій історії): без нього сусідні
+        // записи ставали б між собою в довільному порядку від запиту до запиту.
+        const orders = await Order.find({}).sort({ createdAt: -1, numberOfOrder: -1 });
         
         const result = orders.map(order => {
         return {
@@ -517,6 +529,26 @@ const getOrders = async (req, res) => {
           createdAt: order.createdAt,
           status: order.status,
           isViewed: order.isViewed,
+          // ─── Prom.ua ───
+          //
+          // ⚠️ source віддаємо ЗАВЖДИ, і для сайтових теж: адмінка фільтрує
+          // список у себе, і без цього поля гілка «Сайт / Prom» не має за що
+          // зачепитись. Для старих записів поле відсутнє — хай приїде 'site',
+          // щоб фронт не розбирався з undefined окремо.
+          source: order.source || 'site',
+          promOrderId: order.promOrderId,
+          promStatus: order.promStatus,
+          promPaymentStatus: order.promPaymentStatus,
+          promPaymentName: order.promPaymentName,
+          promCommission: order.promCommission,
+          promCommissionRefunded: order.promCommissionRefunded,
+          // ⚠️ Позиції Prom — у списку, а не лише в картці: рядок списку
+          // показує назву першого товару й кількість, і для Prom брати їх
+          // більше нізвідки (cartItems у таких замовлень порожній).
+          promProducts: order.promProducts,
+          promDeclarationNumber: order.promDeclarationNumber,
+          // promRaw свідомо НЕ віддаємо: це сире замовлення Prom цілком, воно
+          // нікому не потрібне в списку й роздуло б відповідь у кілька разів.
         };
         })
         
@@ -918,6 +950,19 @@ const updateOrderById = async (req, res) => {
 
   if (!current) {
     throw HttpError(404, 'Order not found');
+  }
+
+  // ⚠️ Замовлення з Prom у Фазі 1 — ДЗЕРКАЛО, і редагувати його тут нема сенсу
+  // навіть технічно: наступний прохід імпорту (кожні десять хвилин) затер би
+  // правку назад значенням із Prom. Тобто менеджер побачив би, що зміна
+  // «не зберігається», і шукав би баг там, де його немає.
+  //
+  // ⚠️ Перевірка на БЕКУ, а не лише ховання кнопок в адмінці: адмінка на
+  // Netlify викладається руками й може відстати від бека, а список замовлень
+  // шле назад увесь об'єкт — крок статусу зі списку пройшов би й без кнопок у
+  // картці. Зміна статусів у Prom — окрема фаза.
+  if (current.source === 'prom') {
+    throw HttpError(409, 'Замовлення з Prom — лише для перегляду');
   }
 
   const { status, cartItems } = req.body;
@@ -2231,6 +2276,78 @@ const getNpTrackingStatus = async (req, res) => {
   });
 };
 
+// ─── Prom.ua ──────────────────────────────────────────────────────────────
+
+// Запустити імпорт із Prom негайно — кнопка «Оновити з Prom» в адмінці.
+//
+// ⚠️ Прохід той самий, що в крона, а не його копія. Друга реалізація «як у
+// крона, але з ручки» розійшлася б із ним на першій же правці, і кнопка
+// почала б робити не те, що відбувається саме по собі.
+//
+// ⚠️ Замок спільний із кроном (runPromImport бере його сам). Якщо прохід уже
+// йде, повертаємо skipped, а не 409: натиснути кнопку в ту саму хвилину, коли
+// спрацював крон, — не помилка користувача, і показувати йому помилку не за що.
+const syncPromOrders = async (req, res) => {
+  const { token } = req.user;
+  const admin = await Admin.findOne({ token });
+
+  if (!admin) {
+    throw HttpError(404, 'Not Found');
+  }
+
+  const підсумок = await runPromImport();
+
+  if (підсумок.skipped) {
+    res.status(200).json({
+      result: { skipped: true, message: 'Синхронізація вже йде — зачекайте' },
+    });
+
+    return;
+  }
+
+  res.status(200).json({
+    result: {
+      skipped: false,
+      created: підсумок.нових,
+      updated: підсумок.оновлених,
+      skippedDrafts: підсумок.пропущено,
+      seen: підсумок.побачено,
+      errors: підсумок.помилок,
+    },
+  });
+};
+
+// Коли імпорт проходив востаннє і чим закінчив. Без цього «замовлення з Prom
+// не з'являються» і «крон не запускався» виглядають однаково — та сама
+// причина, що й у getNpTrackingStatus.
+const getPromSyncStatus = async (req, res) => {
+  const { token } = req.user;
+  const admin = await Admin.findOne({ token });
+
+  if (!admin) {
+    throw HttpError(404, 'Not Found');
+  }
+
+  const [lock, settings, замовлень] = await Promise.all([
+    CronLock.findById(ЗАМОК_PROM).lean(),
+    loadSettings(),
+    Order.countDocuments({ source: PROM_SOURCE }),
+  ]);
+
+  res.status(200).json({
+    result: {
+      schedule: РОЗКЛАД_PROM,
+      timezone: ЧАСОВИЙ_ПОЯС_ТРЕКІНГУ,
+      running: Boolean(lock && lock.running),
+      startedAt: (lock && lock.startedAt) || null,
+      finishedAt: (lock && lock.finishedAt) || null,
+      lastResult: (lock && lock.lastResult) || '',
+      lastPromSyncAt: settings.lastPromSyncAt || null,
+      promOrders: замовлень,
+    },
+  });
+};
+
 // Додати посилку до замовлення.
 const createOrderParcel = async (req, res) => {
   const { token } = req.user;
@@ -3033,6 +3150,8 @@ module.exports = {
   markPrint3dViewed: ctrlWrapper(markPrint3dViewed),
   markFeedbackViewed: ctrlWrapper(markFeedbackViewed),
   reorderProducts: ctrlWrapper(reorderProducts),
+  syncPromOrders: ctrlWrapper(syncPromOrders),
+  getPromSyncStatus: ctrlWrapper(getPromSyncStatus),
 
 
 

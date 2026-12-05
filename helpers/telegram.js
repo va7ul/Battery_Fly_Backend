@@ -160,6 +160,78 @@ function buildOrderMessage(order) {
   return lines.join('\n');
 }
 
+// Нове замовлення з Prom.ua.
+//
+// ⚠️ Окремий білдер, а не прапорець у buildOrderMessage. Той читає cartItems,
+// яких у Prom-замовлення немає взагалі (позиції лежать у promProducts зі своєю
+// формою), і спосіб оплати через getPaymentLabel — а в Prom назва приходить
+// готовою в promPaymentName. Спроба обслужити обидва формати однією функцією
+// дала б дві гілки в кожному рядку.
+//
+// ⚠️ Джерело в заголовку видно ОДРАЗУ. Замовлення з Prom менеджер обробляє в
+// кабінеті Prom, а не в нас, і сповіщення, яке не каже про це з першого рядка,
+// щоразу коштувало б відкритої картки, щоб це зрозуміти.
+function buildPromItemsBlock(promProducts) {
+  const items = Array.isArray(promProducts) ? promProducts : [];
+
+  if (items.length === 0) {
+    return '';
+  }
+
+  const lines = items
+    .slice(0, MAX_ITEMS_IN_MESSAGE)
+    .map(item => `• ${escapeHtml(item.name)} × ${escapeHtml(item.quantity)}`);
+
+  if (items.length > MAX_ITEMS_IN_MESSAGE) {
+    const rest = items.length - MAX_ITEMS_IN_MESSAGE;
+
+    lines.push(`…і ще ${rest} ${pluralizeItems(rest)}`);
+  }
+
+  return lines.join('\n');
+}
+
+function buildPromOrderMessage(order) {
+  const customer = [order.lastName, order.firstName].filter(Boolean).join(' ');
+  const delivery = [order.deliveryType, order.city].filter(Boolean).join(', ');
+
+  const lines = [
+    `🛒 <b>Нове замовлення з Prom №${escapeHtml(order.numberOfOrder)}</b>`,
+    `👤 ${escapeHtml(customer)}${order.tel ? `, ${escapeHtml(order.tel)}` : ''}`,
+    `💰 <b>${formatMoney(order.together)} ₴</b>`,
+  ];
+
+  if (order.promPaymentName) {
+    lines.push(`💳 ${escapeHtml(order.promPaymentName)}`);
+  }
+
+  const items = buildPromItemsBlock(order.promProducts);
+
+  if (items) {
+    lines.push(`📦\n${items}`);
+  }
+
+  if (delivery) {
+    lines.push(`🚚 ${escapeHtml(delivery)}`);
+  }
+
+  if (order.promDeclarationNumber) {
+    lines.push(`🚚 ТТН ${escapeHtml(order.promDeclarationNumber)}`);
+  }
+
+  if (order.comment) {
+    lines.push(`💬 ${escapeHtml(order.comment)}`);
+  }
+
+  const link = buildAdminLink(order.numberOfOrder);
+
+  if (link) {
+    lines.push(link);
+  }
+
+  return lines.join('\n');
+}
+
 // Заявка з форми зв'язку. Поля взяті з реальної моделі (models/feedback.js):
 // name, tel, comment (у запиті приходить як text) і власний numberOfOrder.
 // Email у заявці не зберігається взагалі, тож рядка з ним тут немає.
@@ -222,6 +294,16 @@ async function notifyNewOrder(order) {
     return await sendTelegramMessage(buildOrderMessage(order));
   } catch (error) {
     console.error('[telegram] order notification failed:', error.message);
+
+    return false;
+  }
+}
+
+async function notifyNewPromOrder(order) {
+  try {
+    return await sendTelegramMessage(buildPromOrderMessage(order));
+  } catch (error) {
+    console.error('[telegram] prom order notification failed:', error.message);
 
     return false;
   }
@@ -308,9 +390,11 @@ async function notifyNewFeedback(feedback) {
 module.exports = {
   sendTelegramMessage,
   buildOrderMessage,
+  buildPromOrderMessage,
   buildFeedbackMessage,
   buildDeliveryProblemMessage,
   notifyNewOrder,
+  notifyNewPromOrder,
   notifyNewFeedback,
   notifyDeliveryProblem,
 };
