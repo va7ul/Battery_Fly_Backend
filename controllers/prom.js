@@ -305,6 +305,9 @@ const createPromTtn = async (req, res) => {
         promDeclarationNumber: номер,
         promTtnRef: ref,
         promTtnSource: 'ours',
+        // Поки не передали — вважаємо неприйнятою. Так стан у базі ніколи не
+        // буває оптимістичнішим за дійсність.
+        promTtnAccepted: false,
       },
     }
   );
@@ -334,6 +337,7 @@ const createPromTtn = async (req, res) => {
     return;
   }
 
+  await Order.updateOne({ _id: order._id }, { $set: { promTtnAccepted: true } });
   await logManagerJournal(order._id, 'system', PROM_ДІЇ.ttnПередано(номер), admin.login);
 
   res.status(200).json({ result: await дзеркалити(order), promAccepted: true });
@@ -352,6 +356,7 @@ const resendPromTtn = async (req, res) => {
     declarationId: order.promDeclarationNumber,
   });
 
+  await Order.updateOne({ _id: order._id }, { $set: { promTtnAccepted: true } });
   await logManagerJournal(
     order._id,
     'system',

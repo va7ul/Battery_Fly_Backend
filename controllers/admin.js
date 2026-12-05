@@ -547,6 +547,7 @@ const getOrders = async (req, res) => {
           promProducts: order.promProducts,
           promDeclarationNumber: order.promDeclarationNumber,
           promTtnSource: order.promTtnSource,
+          promTtnAccepted: order.promTtnAccepted,
           // ⚠️ promUnifiedStatus потрібен саме в СПИСКУ: з нього адмінка
           // рахує «не забрав» у статистиці клієнта, проходячи по всіх його
           // замовленнях. Брати його з promRaw не вийде — сире замовлення в
