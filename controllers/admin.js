@@ -1692,12 +1692,16 @@ const getContacts = async (req, res) => {
   // вкладки (на «Із сайту» вкладка «Додані вручну» показувала 0, бо в вибірці
   // ручних не було); по-друге, сторінка — це щонайбільше 50 записів, тож на
   // більшій базі цифри були б стелею, а не кількістю.
-  const [contacts, total, all, site, manual] = await Promise.all([
+  const [contacts, total, all, site, manual, prom] = await Promise.all([
     Contact.find(списковий).sort({ updatedAt: -1 }).skip(пропустити).limit(перPage),
     Contact.countDocuments(списковий),
     Contact.countDocuments(filter),
     Contact.countDocuments({ ...filter, type: 'site' }),
     Contact.countDocuments({ ...filter, type: 'manual' }),
+    // ⚠️ Покупці, уперше побачені в імпорті з Prom. Без власного лічильника
+    // вони потрапляли б у «Усі», але в жодну вкладку — і сума вкладок не
+    // сходилась би з «Усі» без жодного пояснення.
+    Contact.countDocuments({ ...filter, type: PROM_SOURCE }),
   ]);
 
   // Підсумки по замовленнях — по одному запиту на клієнта сторінки. Сторінка
@@ -1716,7 +1720,7 @@ const getContacts = async (req, res) => {
     })
   );
 
-  res.status(200).json({ result, total, counts: { all, site, manual } });
+  res.status(200).json({ result, total, counts: { all, site, manual, prom } });
 };
 
 const getContactById = async (req, res) => {
