@@ -32,6 +32,7 @@ const {
   explainRedeliveryRefusal,
   створитиНакладнуЗаАдресою,
 } = require('../helpers/ttn');
+const { applyStockChange } = require('../helpers/stock');
 const { Contact } = require('../models/contact');
 const { normalizePhone, toUaPhone } = require('../helpers/phone');
 // Статус накладної потрібен перед скиданням ТТН: тихо скидаємо лише те, що
@@ -907,36 +908,6 @@ const getFeedback = async (req, res) => {
   });
 }
 
-// Списання / повернення залишків.
-//
-// $inc, а не запис абсолютного значення. Стара версія рахувала
-// `item.quantity ± quantityOrdered`, де `item.quantity` приходило З ТІЛА
-// ЗАПИТУ — тобто залишок на момент, коли адмінка востаннє бачила товар.
-// При підтвердженні це ще працювало (адмінка перед тим підтягує свіжі
-// quantity), а от при скасуванні вона шле кошик як є, зі стоком на момент
-// ОФОРМЛЕННЯ замовлення. На тесті це давало 13 замість 10: товар з'являвся
-// з повітря. $inc змінює залишок відносно поточного значення в базі й не
-// залежить від того, що надіслав клієнт.
-const applyStockChange = async (cartItems, sign) => {
-  if (!Array.isArray(cartItems)) {
-    return;
-  }
-
-  for (const item of cartItems) {
-    const ordered = Number(item.quantityOrdered);
-
-    if (!Number.isFinite(ordered) || ordered <= 0) {
-      continue;
-    }
-
-    const delta = { $inc: { quantity: sign * ordered } };
-    const product = await Product.findOneAndUpdate({ _id: item._id }, delta, { new: true });
-
-    if (!product) {
-      await ProductZbirky.findOneAndUpdate({ _id: item._id }, delta, { new: true });
-    }
-  }
-};
 
 // Зміна замовлення з адмінки: статус, ТТН, ручна знижка, склад кошика.
 //
@@ -1126,14 +1097,14 @@ const updateOrderById = async (req, res) => {
   // товар закріплений за клієнтом. Прапорець не дає списати двічі, якщо
   // картку збережуть ще раз уже в тому самому статусі.
   if (status === ORDER_STATUS.PAID && !current.stockDeducted) {
-    await applyStockChange(cartItems, -1);
+    await applyStockChange(cartItems, -1, { orderId: current._id });
     updateFields.stockDeducted = true;
   }
 
   // Повернення на залишки — за ФАКТОМ списання, а не за статусом: скасувати
   // можуть і з «Оплачено», і з «Відправлено».
   if (status === ORDER_STATUS.CANCELLED && current.stockDeducted) {
-    await applyStockChange(cartItems, 1);
+    await applyStockChange(cartItems, 1, { orderId: current._id });
     updateFields.stockDeducted = false;
   }
 
