@@ -174,7 +174,67 @@ async function applyStockChange(cartItems, sign, { orderId } = {}) {
   return підсумок;
 }
 
+// Наш товар і ємність за позицією Prom.
+//
+// ⚠️ Шукаємо у двох місцях, бо зіставлення живе на двох рівнях: у товарів
+// без ємностей — на самому товарі, в ємнісних — у рядку capacityStock.
+async function знайтиЗаPromId(promProductId) {
+  const id = Number(promProductId);
+
+  if (!Number.isFinite(id)) {
+    return null;
+  }
+
+  for (const Model of [Product, ProductZbirky]) {
+    const безЄмностей = await Model.findOne({ promProductId: id }).lean();
+
+    if (безЄмностей) {
+      return { _id: безЄмностей._id, capacityKey: null, name: безЄмностей.name };
+    }
+
+    const зЄмністю = await Model.findOne({ 'capacityStock.promProductId': id }).lean();
+
+    if (зЄмністю) {
+      const рядок = (зЄмністю.capacityStock || []).find(р => Number(р.promProductId) === id);
+
+      return { _id: зЄмністю._id, capacityKey: рядок ? рядок.key : null, name: зЄмністю.name };
+    }
+  }
+
+  return null;
+}
+
+// Позиції замовлення Prom → кошик у формі, зрозумілій applyStockChange.
+//
+// Повертає { позиції, безМапи } — друге не порожнє, якщо хоч одну позицію
+// Prom ми не вміємо зіставити з нашим товаром.
+async function кошикЗPromЗамовлення(promProducts) {
+  const позиції = [];
+  const безМапи = [];
+
+  for (const товар of promProducts || []) {
+    const знайдене = await знайтиЗаPromId(товар.promProductId);
+
+    if (!знайдене) {
+      безМапи.push(товар.name || товар.sku || String(товар.promProductId));
+
+      continue;
+    }
+
+    позиції.push({
+      _id: знайдене._id,
+      capacityKey: знайдене.capacityKey,
+      quantityOrdered: Number(товар.quantity) || 0,
+      name: знайдене.name,
+    });
+  }
+
+  return { позиції, безМапи };
+}
+
 module.exports = {
+  знайтиЗаPromId,
+  кошикЗPromЗамовлення,
   applyStockChange,
   перерахуватиСуму,
   знайтиТовар,

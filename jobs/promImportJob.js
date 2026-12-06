@@ -11,8 +11,10 @@ const {
   updatePromStock,
   PROM_PAGE_LIMIT,
   PROM_STATUS,
+  PROM_FINAL_STATUSES,
 } = require('../helpers/prom');
 const { attachContactToOrder } = require('../helpers/contacts');
+const { applyStockChange, кошикЗPromЗамовлення } = require('../helpers/stock');
 const { logJournal, АВТО } = require('../helpers/activities');
 const { notifyNewPromOrder } = require('../helpers/telegram');
 const { acquireLock, releaseLock } = require('../helpers/cronLock');
@@ -117,6 +119,8 @@ async function створити(promOrder, { перший }) {
 
   await logJournal(order._id, 'system', АВТО.prom(promOrder.id));
 
+  await списатиЗаЗамовленням(order, promOrder, { перший });
+
   // ⚠️ На першому проході НЕ сповіщаємо. Двісті повідомлень у Telegram за
   // історію, яку власник і так бачив у кабінеті Prom, — це не сповіщення, а
   // спам, після якого канал перестають читати.
@@ -127,8 +131,79 @@ async function створити(promOrder, { перший }) {
   return order;
 }
 
+// Списання складу за замовленням з Prom.
+//
+// ⚠️ Списуємо при ІМПОРТІ, а не на «Оплачено», як у сайтових. Замовлення з
+// Prom приходить уже оформленим, нашого конвеєра статусів до нього не
+// застосовують, і чекати на крок, якого ніхто не зробить, означало б не
+// списати ніколи.
+//
+// ⚠️ Позиції без зіставлення НЕ списуються й помічаються видимо. Їх на
+// старті буде багато: доки власник не заповнив таблицю відповідностей, ми
+// просто не знаємо, який це наш товар, а вгадувати за назвою — це
+// списати не те.
+async function списатиЗаЗамовленням(order, promOrder, { перший }) {
+  // ⚠️ НА ПЕРШОМУ ПРОХОДІ НЕ СПИСУЄМО НІЧОГО. Backfill заводить усю історію
+  // — сотні замовлень, виконаних місяці тому, — і кожне з них пройшло б тут
+  // як щойно оформлене. Склад пішов би в глибокий мінус за одну ніч, причому
+  // тихо: формально все відпрацювало б правильно.
+  if (перший) {
+    return;
+  }
+
+  // ⚠️ Закрите замовлення теж не чіпає склад. Воно могло доїхати до нас уже
+  // виконаним (ми пропустили його, поки щось лежало), і товар за ним давно
+  // поїхав. Недорахувати тут безпечніше, ніж списати вдруге.
+  if (PROM_FINAL_STATUSES.includes(promOrder.status)) {
+    return;
+  }
+
+  const { позиції, безМапи } = await кошикЗPromЗамовлення(order.promProducts);
+
+  if (безМапи.length > 0) {
+    await Order.updateOne(
+      { _id: order._id },
+      { $set: { promStockSkipped: true, promStockSkippedItems: безМапи } }
+    );
+
+    await logJournal(
+      order._id,
+      'system',
+      `⚠️ Склад не змінено: немає відповідності для ${безМапи.join(', ')}`
+    );
+  }
+
+  if (позиції.length === 0) {
+    return;
+  }
+
+  await applyStockChange(позиції, -1, { orderId: order._id });
+
+  // ⚠️ Прапорець ставимо, лише якщо справді щось списали: за ним потім
+  // вирішується, чи повертати залишок при скасуванні.
+  await Order.updateOne({ _id: order._id }, { $set: { stockDeducted: true } });
+}
+
 // Уже відоме замовлення: дзеркалимо те, що змінилось у Prom.
 async function оновити(наявне, promOrder) {
+  // ⚠️ Скасували в Prom — повертаємо залишок. За ФАКТОМ списання
+  // (stockDeducted), а не за статусом: частина замовлень приходить уже
+  // скасованою й ніколи нічого не списувала.
+  if (
+    promOrder.status === PROM_STATUS.CANCELED &&
+    наявне.stockDeducted &&
+    наявне.promStatus !== PROM_STATUS.CANCELED
+  ) {
+    const { позиції } = await кошикЗPromЗамовлення(наявне.promProducts);
+
+    if (позиції.length > 0) {
+      await applyStockChange(позиції, 1, { orderId: наявне._id });
+      await logJournal(наявне._id, 'system', 'Скасовано в Prom — залишок повернено на склад');
+    }
+
+    await Order.updateOne({ _id: наявне._id }, { $set: { stockDeducted: false } });
+  }
+
   // buildPromUpdate віддає БІЛИЙ список полів. internalNote, isViewed і
   // contactId до нього не входять свідомо: примітку написав менеджер,
   // «переглянуто» натиснув він, клієнта прив'язали ми — прохід кожні десять
