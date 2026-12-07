@@ -35,6 +35,9 @@ router.put('/put-order/:id', authAdm, ctrl.updateOrderById);
 router.get('/dashboard', authAdm, ctrl.getDashboard);
 router.get('/order-message/:numberOfOrder', authAdm, ctrl.getOrderMessage);
 router.put('/products/reorder', authAdm, ctrl.reorderProducts);
+// ⚠️ Повний товар для картки адмінки. Публічна /products/:id зрізає внутрішні
+// поля синхронізації з Prom, а картці вони потрібні.
+router.get('/products/:id', authAdm, ctrl.getProductByIdAdm);
 router.get('/counters', authAdm, ctrl.getCounters);
 router.patch('/orders/:numberOfOrder/viewed', authAdm, ctrl.markOrderViewed);
 router.patch('/print3d/:id/viewed', authAdm, ctrl.markPrint3dViewed);

@@ -3,6 +3,10 @@ const { CodeOfGoods } = require('../models/codeOdGoods')
 const {ProductZbirky} = require('../models/products_zbirky')
 const { HttpError, ctrlWrapper } = require('../helpers');
 const { ORDER_SORT, sortByOrder } = require('../helpers/productScopes');
+// ⚠️ Усе, що виходить із цього контролера, проходить крізь публічну форму:
+// ручки відкриті без авторизації, а в документі товару лежать наші внутрішні
+// поля синхронізації з Prom.
+const { публічнийТовар, публічніТовари } = require('../helpers/publicProduct');
 
 const getAllProducts = async (req, res) => {
     console.log("All")
@@ -14,10 +18,10 @@ const getAllProducts = async (req, res) => {
         throw HttpError(401, 'Bad request');
     }
     res.status(200).json({
-      result: [
+      result: публічніТовари([
         ...products,
         ...productsZbirky,
-      ]
+      ])
     });
 }
 
@@ -32,10 +36,10 @@ const getProductsArray = async (req, res) => {
         throw HttpError(401, 'Bad request');
     }
     res.status(200).json({
-      result: [
+      result: публічніТовари([
         ...prod,
         ...productsZbirky,
-      ]
+      ])
     });
 }
 
@@ -55,7 +59,7 @@ const getAllBatterys = async (req, res) => {
         throw HttpError(401, 'Bad request');
     }
     res.status(200).json({
-        result
+        result: публічніТовари(result)
     });
 };
 
@@ -69,7 +73,7 @@ const getAssemblies = async (req, res) => {
         throw HttpError(401, 'Bad request');
     }
     res.status(200).json({
-        result
+        result: публічніТовари(result)
     });
 };
 
@@ -83,10 +87,10 @@ const getSales = async (req, res) => {
         throw HttpError(401, 'Bad request');
     }
     res.status(200).json({
-        result: [
+        result: публічніТовари([
         ...salesProducts,
         ...salesProductsZbirky
-        ]
+        ])
   });
 }
 
@@ -98,7 +102,7 @@ const getBatterys21700 = async (req, res) => {
         throw HttpError(401, 'Bad request');
     }
     res.status(200).json({
-        result
+        result: публічніТовари(result)
     });
 };
 
@@ -110,7 +114,7 @@ const getBatterys18650 = async (req, res) => {
         throw HttpError(401, 'Bad request');
     }
     res.status(200).json({
-        result
+        result: публічніТовари(result)
     });
 };
 
@@ -123,7 +127,7 @@ const getBatterysFpv = async (req, res) => {
         throw HttpError(401, 'Bad request');
     }
     res.status(200).json({
-        result
+        result: публічніТовари(result)
     });
 };
 
@@ -135,7 +139,7 @@ const getBatterysTransport = async (req, res) => {
         throw HttpError(401, 'Bad request');
     }
     res.status(200).json({
-        result
+        result: публічніТовари(result)
     });
 };
 
@@ -147,7 +151,7 @@ const getBatterysToys = async (req, res) => {
         throw HttpError(401, 'Bad request');
     }
     res.status(200).json({
-        result
+        result: публічніТовари(result)
     });
 };
 
@@ -166,14 +170,14 @@ const getProductById = async (req, res) => {
     // ERR_HTTP_HEADERS_SENT у лог на кожне відкриття картки товару.
     if (product !== null) {
         res.status(200).json({
-            result: product
+            result: публічнийТовар(product)
         });
 
         return;
     }
 
     res.status(200).json({
-        result: productZbirka
+        result: публічнийТовар(productZbirka)
     });
 };
 
@@ -185,7 +189,7 @@ const getDevices = async (req, res) => {
         throw HttpError(401, 'Bad request');
     }
     res.status(200).json({
-        result
+        result: публічніТовари(result)
     });
 };
 
@@ -197,7 +201,7 @@ const getMaterials = async (req, res) => {
         throw HttpError(401, 'Bad request');
     }
     res.status(200).json({
-        result
+        result: публічніТовари(result)
     });
 };
 

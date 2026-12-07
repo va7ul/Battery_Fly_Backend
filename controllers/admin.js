@@ -169,6 +169,41 @@ async function фотоДжерела(copyOf) {
   return Array.isArray(джерело && джерело.image) ? джерело.image : [];
 }
 
+// Товар у ПОВНОМУ вигляді — для картки в адмінці.
+//
+// ⚠️ Навіщо окремо від публічної /products/:id. Відколи публічна ручка зрізає
+// внутрішні поля, картка товару в адмінці перестала бачити `promProductId`,
+// `syncedQuantity` і `syncError` — тобто саме те, з чого вона малює позначку
+// «в Prom / у черзі / помилка» біля кожної ємності. Віддавати ці дані
+// публічно лише заради адмінки означало б лишити витік, якого ми щойно
+// позбулись; тому дані ті самі, а ручка — під авторизацією.
+//
+// ⚠️ Шукаємо в обох колекціях, як і публічна: код товару наскрізний, і картка
+// не знає заздалегідь, звичайний це товар чи збірка.
+const getProductByIdAdm = async (req, res) => {
+  const { token } = req.user;
+  const admin = await Admin.findOne({ token });
+
+  if (!admin) {
+    throw HttpError(404, 'Not Found');
+  }
+
+  const { id } = req.params;
+
+  const [товар, збірка] = await Promise.all([
+    Product.findOne({ codeOfGood: id }).lean(),
+    ProductZbirky.findOne({ codeOfGood: id }).lean(),
+  ]);
+
+  const знайдене = товар || збірка;
+
+  if (!знайдене) {
+    throw HttpError(404, 'Product not found');
+  }
+
+  res.status(200).json({ result: знайдене });
+};
+
 const addProduct = async (req, res) => {
   console.log("addProduct")
     
@@ -3114,6 +3149,7 @@ module.exports = {
   logout: ctrlWrapper(logout),
   getCurrent: ctrlWrapper(getCurrent),
   addProduct: ctrlWrapper(addProduct),
+  getProductByIdAdm: ctrlWrapper(getProductByIdAdm),
   addProductZbirky: ctrlWrapper(addProductZbirky),
   changeHeaderInfo: ctrlWrapper(changeHeaderInfo),
   addHeaderInfo: ctrlWrapper(addHeaderInfo),
