@@ -32,6 +32,12 @@ const {
   explainRedeliveryRefusal,
   створитиНакладнуЗаАдресою,
 } = require('../helpers/ttn');
+const {
+  applyStockChange,
+  прибратиПохіднийЗалишок,
+  звестиРядки,
+  рядкиДляНового,
+} = require('../helpers/stock');
 const { Contact } = require('../models/contact');
 const { normalizePhone, toUaPhone } = require('../helpers/phone');
 // Статус накладної потрібен перед скиданням ТТН: тихо скидаємо лише те, що
@@ -236,6 +242,11 @@ const editProduct = async (req, res) => {
   delete updateFields.keepImages;
   delete updateFields.imageOrder;
 
+  // ⚠️ У товару з ємностями `quantity` — сума рядків, а не окреме число.
+  // Поле «Кількість» із форми тут мусить лишитись без наслідків, інакше
+  // введене менеджером зникало б при наступному перерахунку.
+  прибратиПохіднийЗалишок(current, updateFields);
+
   if (image) {
     if (image.length === 0) {
       throw HttpError(400, 'У товарі має лишитись щонайменше одне фото');
@@ -302,7 +313,17 @@ const addProductZbirky = async (req, res) => {
 
     const order = await getNextOrder(req.body);
 
-    const addResult = await ProductZbirky.create({ ...req.body, codeOfGood, image, capacity: {...newCapacity}, order })
+    // ⚠️ Залишок нової збірки — по рядку на ємність, усі з нулем. Скільки
+    // чого є, знає лише власник; вгадати розподіл неможливо, а єдине число на
+    // весь товар і було тією проблемою, через яку Prom продавав відсутнє.
+    const addResult = await ProductZbirky.create({
+        ...req.body,
+        codeOfGood,
+        image,
+        capacity: {...newCapacity},
+        capacityStock: рядкиДляНового(Object.keys(newCapacity)),
+        order,
+    })
     if (!addResult) {
         throw HttpError(500, 'Internal server eror, write code in DB');
     }
@@ -346,6 +367,18 @@ const editProductZbirky = async (req, res) => {
   // Службові поля контракту не мають осідати в документі товару.
   delete updateFields.keepImages;
   delete updateFields.imageOrder;
+
+  прибратиПохіднийЗалишок(current, updateFields);
+
+  // ⚠️ Ємності збірки редагуються саме тут, тож рядки залишку мусять піти за
+  // ними: нова ємність отримує рядок із нулем, видалена — втрачає свій разом
+  // із зіставленням. Без цього нову ємність не було б як обліковувати, а
+  // видалена й далі шле свою кількість у Prom.
+  const зведення = звестиРядки(current, Object.keys(newCapacity));
+
+  if (зведення) {
+    Object.assign(updateFields, зведення);
+  }
 
   if (image) {
     if (image.length === 0) {
@@ -907,36 +940,6 @@ const getFeedback = async (req, res) => {
   });
 }
 
-// Списання / повернення залишків.
-//
-// $inc, а не запис абсолютного значення. Стара версія рахувала
-// `item.quantity ± quantityOrdered`, де `item.quantity` приходило З ТІЛА
-// ЗАПИТУ — тобто залишок на момент, коли адмінка востаннє бачила товар.
-// При підтвердженні це ще працювало (адмінка перед тим підтягує свіжі
-// quantity), а от при скасуванні вона шле кошик як є, зі стоком на момент
-// ОФОРМЛЕННЯ замовлення. На тесті це давало 13 замість 10: товар з'являвся
-// з повітря. $inc змінює залишок відносно поточного значення в базі й не
-// залежить від того, що надіслав клієнт.
-const applyStockChange = async (cartItems, sign) => {
-  if (!Array.isArray(cartItems)) {
-    return;
-  }
-
-  for (const item of cartItems) {
-    const ordered = Number(item.quantityOrdered);
-
-    if (!Number.isFinite(ordered) || ordered <= 0) {
-      continue;
-    }
-
-    const delta = { $inc: { quantity: sign * ordered } };
-    const product = await Product.findOneAndUpdate({ _id: item._id }, delta, { new: true });
-
-    if (!product) {
-      await ProductZbirky.findOneAndUpdate({ _id: item._id }, delta, { new: true });
-    }
-  }
-};
 
 // Зміна замовлення з адмінки: статус, ТТН, ручна знижка, склад кошика.
 //
@@ -1126,14 +1129,14 @@ const updateOrderById = async (req, res) => {
   // товар закріплений за клієнтом. Прапорець не дає списати двічі, якщо
   // картку збережуть ще раз уже в тому самому статусі.
   if (status === ORDER_STATUS.PAID && !current.stockDeducted) {
-    await applyStockChange(cartItems, -1);
+    await applyStockChange(cartItems, -1, { orderId: current._id });
     updateFields.stockDeducted = true;
   }
 
   // Повернення на залишки — за ФАКТОМ списання, а не за статусом: скасувати
   // можуть і з «Оплачено», і з «Відправлено».
   if (status === ORDER_STATUS.CANCELLED && current.stockDeducted) {
-    await applyStockChange(cartItems, 1);
+    await applyStockChange(cartItems, 1, { orderId: current._id });
     updateFields.stockDeducted = false;
   }
 

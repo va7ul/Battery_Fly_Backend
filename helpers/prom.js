@@ -563,6 +563,116 @@ async function savePromDeclarationId({ orderId, declarationId }) {
   return data;
 }
 
+// ─── Каталог і залишки ─────────────────────────────────────────────────────
+
+// Скільки позицій шлемо одним запитом.
+//
+// ⚠️ Справжньої стелі Prom не називає, а в тесті пройшов пакет із трьох.
+// П'ятдесят — свідомо обережно: якщо Prom почне відмовляти, це видно по
+// errors одразу, а не через місяць на великому асортименті.
+const PROM_STOCK_BATCH = 50;
+
+// Увесь каталог Prom. Потрібен для таблиці відповідностей: менеджер обирає
+// позицію пошуком, тож список має бути повний.
+//
+// ⚠️ Пагінація курсорна, як у замовленнях (`last_id`), хоч зараз позицій 98
+// і вони вміщаються в одну сторінку. Писати «limit=100 і досить» означало б
+// мовчки загубити товари, щойно їх стане 101.
+async function fetchPromCatalog() {
+  const усі = [];
+  let lastId = null;
+
+  for (let сторінка = 0; сторінка < 40; сторінка += 1) {
+    const params = { limit: PROM_PAGE_LIMIT };
+
+    if (lastId) {
+      params.last_id = lastId;
+    }
+
+    const data = await promGet('/products/list', params);
+    const пачка = Array.isArray(data.products) ? data.products : [];
+
+    if (пачка.length === 0) {
+      break;
+    }
+
+    усі.push(...пачка);
+
+    if (пачка.length < PROM_PAGE_LIMIT) {
+      break;
+    }
+
+    lastId = пачка[пачка.length - 1].id;
+  }
+
+  return усі;
+}
+
+// Наявність за кількістю.
+//
+// ⚠️ ПАРА, А НЕ ДВІ НЕЗАЛЕЖНІ РЕЧІ. Перевірено живим запитом: Prom
+// відхиляє `quantity_in_stock: 0` у товару, що значиться в наявності, —
+// «Неверное значение для товара в наличии», processed_ids порожній. І
+// навпаки: повернувши залишок, але не знявши not_available, ми лишили б
+// товар згашеним назавжди. Тому кількість і наявність завжди їдуть разом.
+const наявність = кількість => (Number(кількість) > 0 ? 'available' : 'not_available');
+
+// Відправка залишків у Prom пакетом.
+//
+// Приймає [{ id, quantity }], повертає { ok: [id…], errors: { id: причина } }.
+//
+// ⚠️ УСПІХ РАХУЄТЬСЯ ПО КОЖНОМУ id ОКРЕМО. `HTTP 200` тут не означає нічого:
+// у живому тесті Prom відповів 200 із порожнім processed_ids і поясненням в
+// errors. Якби код вірив кодові відповіді, залишок вважався б відправленим,
+// а в Prom лишилося б старе число — тобто рівно те, заради чого вся ця
+// синхронізація й робиться.
+async function updatePromStock(позиції) {
+  const результат = { ok: [], errors: {} };
+
+  for (let i = 0; i < позиції.length; i += PROM_STOCK_BATCH) {
+    const пачка = позиції.slice(i, i + PROM_STOCK_BATCH);
+
+    const тіло = пачка.map(({ id, quantity }) => ({
+      id: Number(id),
+      quantity_in_stock: Number(quantity),
+      presence: наявність(quantity),
+    }));
+
+    let data;
+
+    try {
+      data = await promPost('/products/edit', тіло);
+    } catch (error) {
+      // Упала вся пачка — позначаємо кожну позицію, щоб наступний прохід
+      // спробував знову, а менеджер побачив причину.
+      пачка.forEach(({ id }) => {
+        результат.errors[id] = error.message;
+      });
+
+      continue;
+    }
+
+    const оброблені = new Set((data.processed_ids || []).map(Number));
+    const помилки = data.errors || {};
+
+    пачка.forEach(({ id }) => {
+      if (оброблені.has(Number(id))) {
+        результат.ok.push(Number(id));
+
+        return;
+      }
+
+      const причина = помилки[id] || помилки[String(id)];
+
+      результат.errors[id] = причина
+        ? JSON.stringify(причина)
+        : 'Prom не підтвердив оновлення (немає в processed_ids)';
+    });
+  }
+
+  return результат;
+}
+
 // Поля, які імпорт має право ПЕРЕЗАПИСУВАТИ на вже наявному замовленні.
 //
 // ⚠️ Список білий, а не чорний, і це принципово. internalNote, isViewed,
@@ -652,6 +762,9 @@ module.exports = {
   PROM_FINAL_STATUSES,
   setPromOrderStatus,
   savePromDeclarationId,
+  fetchPromCatalog,
+  updatePromStock,
+  PROM_STOCK_BATCH,
   buildOrderFromProm,
   buildPromUpdate,
   ОНОВЛЮВАНІ_ПОЛЯ,

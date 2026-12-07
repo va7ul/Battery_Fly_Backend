@@ -70,6 +70,12 @@ router.post('/prom/orders/:numberOfOrder/ttn', authAdm, promCtrl.createPromTtn);
 // Повторна передача номера накладної: накладна створена, а Prom її не прийняв.
 router.post('/prom/orders/:numberOfOrder/ttn/resend', authAdm, promCtrl.resendPromTtn);
 
+// ─── Відповідності «наш товар + ємність → позиція Prom» ───
+// Каталог Prom для вибору позиції; мапа й залишки — читання та збереження.
+router.get('/prom/catalog', authAdm, promCtrl.getPromCatalog);
+router.get('/prom/mapping', authAdm, promCtrl.getPromMapping);
+router.put('/prom/mapping', authAdm, promCtrl.updatePromMapping);
+
 // Посилки замовлення: формування накладних, скидання, контроль повноти.
 //
 // ⚠️ Ручок create-ttn і reset-ttn рівня ЗАМОВЛЕННЯ більше немає. Вони вміли

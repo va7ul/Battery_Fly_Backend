@@ -17,6 +17,8 @@
 // createPromTtn: накладна вже створена в Пошті, і втратити її не можна.
 
 const { Order } = require('../models/order');
+const { Product } = require('../models/product');
+const { ProductZbirky } = require('../models/products_zbirky');
 const { Admin } = require('../models/admin');
 const { HttpError, ctrlWrapper } = require('../helpers');
 const {
@@ -28,8 +30,10 @@ const {
   setPromOrderStatus,
   savePromDeclarationId,
   fetchPromOrder,
+  fetchPromCatalog,
   buildPromUpdate,
 } = require('../helpers/prom');
+const { перерахуватиСуму } = require('../helpers/stock');
 const { logManagerJournal, PROM_ДІЇ } = require('../helpers/activities');
 const { getSettings, getMissingSenderFields } = require('../helpers/settings');
 const { створитиНакладнуЗаАдресою } = require('../helpers/ttn');
@@ -397,7 +401,202 @@ const resendPromTtn = async (req, res) => {
   res.status(200).json({ result: await дзеркалити(order), promAccepted: true });
 };
 
+// ─── Таблиця відповідностей «наш товар + ємність → позиція Prom» ───────────
+
+// Дві колекції товарів живуть паралельно, і рядок мапи має знати, з якої він.
+const КОЛЕКЦІЇ = { product: Product, zbirky: ProductZbirky };
+
+// Каталог Prom для вибору позиції.
+//
+// ⚠️ Ходить у Prom НА КОЖЕН запит, без кешу. Позицій ~100, сторінка
+// відповідностей відкривається зрідка, а застарілий кеш тут гірший за зайвий
+// запит: менеджер обирав би позицію, якої вже немає.
+const getPromCatalog = async (req, res) => {
+  const { token } = req.user;
+  const admin = await Admin.findOne({ token });
+
+  if (!admin) {
+    throw HttpError(404, 'Not Found');
+  }
+
+  const товари = await fetchPromCatalog();
+
+  // Віддаємо лише те, що потрібно для вибору: решта (опис, ключові слова)
+  // роздула б відповідь у рази без жодної користі.
+  res.status(200).json({
+    result: товари.map(т => ({
+      id: т.id,
+      name: т.name,
+      sku: т.sku || '',
+      image: (т.images && т.images[0] && т.images[0].thumbnail_url) || т.main_image || '',
+      quantityInStock: т.quantity_in_stock ?? null,
+      presence: т.presence || null,
+      status: т.status || null,
+    })),
+  });
+};
+
+// Рядки нашого боку: по рядку на ємність, плюс по рядку на товар без ємностей.
+function рядкиТовару(товар, collection) {
+  const спільне = {
+    _id: String(товар._id),
+    collection,
+    codeOfGood: товар.codeOfGood,
+    name: товар.name,
+    image: (товар.image || [])[0] || '',
+  };
+
+  const рядки = товар.capacityStock || [];
+
+  if (рядки.length === 0) {
+    return [
+      {
+        ...спільне,
+        capacityKey: null,
+        quantity: Number(товар.quantity) || 0,
+        promProductId: товар.promProductId ?? null,
+        syncedQuantity: товар.syncedQuantity ?? null,
+        syncError: товар.syncError ?? null,
+      },
+    ];
+  }
+
+  return рядки.map(р => ({
+    ...спільне,
+    capacityKey: р.key,
+    quantity: Number(р.quantity) || 0,
+    promProductId: р.promProductId ?? null,
+    syncedQuantity: р.syncedQuantity ?? null,
+    syncError: р.syncError ?? null,
+  }));
+}
+
+const getPromMapping = async (req, res) => {
+  const { token } = req.user;
+  const admin = await Admin.findOne({ token });
+
+  if (!admin) {
+    throw HttpError(404, 'Not Found');
+  }
+
+  const [товари, збірки] = await Promise.all([
+    Product.find({}).sort({ codeOfGood: 1 }).lean(),
+    ProductZbirky.find({}).sort({ codeOfGood: 1 }).lean(),
+  ]);
+
+  const рядки = [
+    ...товари.flatMap(т => рядкиТовару(т, 'product')),
+    ...збірки.flatMap(т => рядкиТовару(т, 'zbirky')),
+  ];
+
+  res.status(200).json({
+    result: рядки,
+    counts: {
+      total: рядки.length,
+      mapped: рядки.filter(р => р.promProductId).length,
+    },
+  });
+};
+
+// Збереження мапи й залишків.
+//
+// ⚠️ Одна ручка на двоє, бо менеджер робить це одним рухом: зіставив
+// позицію — тут же вписав, скільки її є. Дві окремі ручки означали б два
+// збереження на один рядок і стан, у якому мапа вже є, а залишку ще немає.
+//
+// ⚠️ `quantity` і `promProductId` НЕОБОВ'ЯЗКОВІ кожен окремо: адмінка шле
+// лише те, що менеджер змінив. Відсутнє поле не чіпаємо — інакше збереження
+// мапи обнуляло б залишок.
+const updatePromMapping = async (req, res) => {
+  const { token } = req.user;
+  const admin = await Admin.findOne({ token });
+
+  if (!admin) {
+    throw HttpError(404, 'Not Found');
+  }
+
+  const рядки = req.body && req.body.rows;
+
+  if (!Array.isArray(рядки) || рядки.length === 0) {
+    throw HttpError(400, 'Немає рядків для збереження');
+  }
+
+  let збережено = 0;
+
+  for (const рядок of рядки) {
+    const Model = КОЛЕКЦІЇ[рядок.collection];
+
+    if (!Model) {
+      throw HttpError(400, `Невідома колекція «${рядок.collection}»`);
+    }
+
+    const мапаЗадана = Object.prototype.hasOwnProperty.call(рядок, 'promProductId');
+    const залишокЗаданий = Object.prototype.hasOwnProperty.call(рядок, 'quantity');
+
+    const кількість = Number(рядок.quantity);
+
+    if (залишокЗаданий && (!Number.isFinite(кількість) || кількість < 0)) {
+      throw HttpError(400, 'Залишок має бути числом не меншим за нуль');
+    }
+
+    const promId =
+      рядок.promProductId === null || рядок.promProductId === ''
+        ? null
+        : Number(рядок.promProductId);
+
+    if (мапаЗадана && promId !== null && !Number.isFinite(promId)) {
+      throw HttpError(400, 'Позиція Prom має бути числовим id');
+    }
+
+    const $set = {};
+
+    if (рядок.capacityKey) {
+      // ⚠️ arrayFilters, а не крапковий шлях: ключ може бути дробовим
+      // («11.6»), і Mongo розібрав би крапку як вкладеність.
+      if (залишокЗаданий) $set['capacityStock.$[el].quantity'] = кількість;
+      if (мапаЗадана) $set['capacityStock.$[el].promProductId'] = promId;
+
+      if (Object.keys($set).length === 0) continue;
+
+      // Залишок змінився вручну — старе «що прийняв Prom» більше не чинне,
+      // тож наступний прохід мусить відправити його заново.
+      if (залишокЗаданий) $set['capacityStock.$[el].syncedQuantity'] = null;
+
+      const { matchedCount } = await Model.updateOne(
+        { _id: рядок._id },
+        { $set },
+        { arrayFilters: [{ 'el.key': рядок.capacityKey }] }
+      );
+
+      if (matchedCount === 0) {
+        throw HttpError(404, `Не знайдено ємність «${рядок.capacityKey}»`);
+      }
+
+      if (залишокЗаданий) {
+        await перерахуватиСуму(Model, рядок._id);
+      }
+    } else {
+      if (залишокЗаданий) {
+        $set.quantity = кількість;
+        $set.syncedQuantity = null;
+      }
+      if (мапаЗадана) $set.promProductId = promId;
+
+      if (Object.keys($set).length === 0) continue;
+
+      await Model.updateOne({ _id: рядок._id }, { $set });
+    }
+
+    збережено += 1;
+  }
+
+  res.status(200).json({ result: { saved: збережено } });
+};
+
 module.exports = {
+  getPromCatalog: ctrlWrapper(getPromCatalog),
+  getPromMapping: ctrlWrapper(getPromMapping),
+  updatePromMapping: ctrlWrapper(updatePromMapping),
   setPromStatus: ctrlWrapper(setPromStatus),
   cancelPromOrder: ctrlWrapper(cancelPromOrder),
   createPromTtn: ctrlWrapper(createPromTtn),
