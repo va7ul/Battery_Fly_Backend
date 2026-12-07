@@ -32,7 +32,12 @@ const {
   explainRedeliveryRefusal,
   створитиНакладнуЗаАдресою,
 } = require('../helpers/ttn');
-const { applyStockChange } = require('../helpers/stock');
+const {
+  applyStockChange,
+  прибратиПохіднийЗалишок,
+  звестиРядки,
+  рядкиДляНового,
+} = require('../helpers/stock');
 const { Contact } = require('../models/contact');
 const { normalizePhone, toUaPhone } = require('../helpers/phone');
 // Статус накладної потрібен перед скиданням ТТН: тихо скидаємо лише те, що
@@ -237,6 +242,11 @@ const editProduct = async (req, res) => {
   delete updateFields.keepImages;
   delete updateFields.imageOrder;
 
+  // ⚠️ У товару з ємностями `quantity` — сума рядків, а не окреме число.
+  // Поле «Кількість» із форми тут мусить лишитись без наслідків, інакше
+  // введене менеджером зникало б при наступному перерахунку.
+  прибратиПохіднийЗалишок(current, updateFields);
+
   if (image) {
     if (image.length === 0) {
       throw HttpError(400, 'У товарі має лишитись щонайменше одне фото');
@@ -303,7 +313,17 @@ const addProductZbirky = async (req, res) => {
 
     const order = await getNextOrder(req.body);
 
-    const addResult = await ProductZbirky.create({ ...req.body, codeOfGood, image, capacity: {...newCapacity}, order })
+    // ⚠️ Залишок нової збірки — по рядку на ємність, усі з нулем. Скільки
+    // чого є, знає лише власник; вгадати розподіл неможливо, а єдине число на
+    // весь товар і було тією проблемою, через яку Prom продавав відсутнє.
+    const addResult = await ProductZbirky.create({
+        ...req.body,
+        codeOfGood,
+        image,
+        capacity: {...newCapacity},
+        capacityStock: рядкиДляНового(Object.keys(newCapacity)),
+        order,
+    })
     if (!addResult) {
         throw HttpError(500, 'Internal server eror, write code in DB');
     }
@@ -347,6 +367,18 @@ const editProductZbirky = async (req, res) => {
   // Службові поля контракту не мають осідати в документі товару.
   delete updateFields.keepImages;
   delete updateFields.imageOrder;
+
+  прибратиПохіднийЗалишок(current, updateFields);
+
+  // ⚠️ Ємності збірки редагуються саме тут, тож рядки залишку мусять піти за
+  // ними: нова ємність отримує рядок із нулем, видалена — втрачає свій разом
+  // із зіставленням. Без цього нову ємність не було б як обліковувати, а
+  // видалена й далі шле свою кількість у Prom.
+  const зведення = звестиРядки(current, Object.keys(newCapacity));
+
+  if (зведення) {
+    Object.assign(updateFields, зведення);
+  }
 
   if (image) {
     if (image.length === 0) {
