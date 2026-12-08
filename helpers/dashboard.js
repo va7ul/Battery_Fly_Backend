@@ -15,7 +15,13 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const { ORDER_STATUS, CARD_ONLINE, MONOPAY_PARTS } = require('./orderStatus');
 const { ACQUIRING_STATUS } = require('./acquiring');
 const { MONOPAY_STATE, MONOPAY_ACTIVE_SUB_STATES } = require('./monopay');
-const { PROM_SOURCE, PROM_PAYMENT_STATUS, PROM_PAID_STATUSES } = require('./prom');
+const {
+  PROM_SOURCE,
+  PROM_STATUS,
+  PROM_PAYMENT_STATUS,
+  PROM_PAID_STATUSES,
+  PROM_UNIFIED_DELIVERED,
+} = require('./prom');
 
 const CANCELLED_STATUS = ORDER_STATUS.CANCELLED;
 
@@ -504,6 +510,68 @@ async function aggregateStuckOrders(Order) {
   ]);
 }
 
+// Замовлення Prom, яке стоїть без руху.
+//
+// ⚠️ Окрема агрегація, а не SITE_ONLY навиворіт, і причини дві.
+//
+// По-перше, «застрягло» в Prom — це ДВА стани, а не один: `pending` (його ще
+// не підтвердили) і `received` (підтвердили й забули). Наш `status` обидва
+// зводить у «Нове», тож по ньому їх не відрізнити.
+//
+// По-друге, є випадок, де доби чекати не можна взагалі: Пошта вже ВРУЧИЛА
+// посилку, а в Prom замовлення досі «Принят». За Пром-оплатою від цього
+// статусу залежить зарахування грошей продавцю, тобто тиша тут коштує
+// грошей — і саме так три замовлення простояли, поки їх не знайшли руками.
+async function aggregatePromStuck(Order) {
+  const threshold = new Date(Date.now() - STUCK_AFTER_HOURS * 60 * 60 * 1000);
+
+  return Order.aggregate([
+    {
+      $match: {
+        source: PROM_SOURCE,
+        promStatus: { $in: [PROM_STATUS.PENDING, PROM_STATUS.RECEIVED] },
+        $or: [
+          // Вручене Поштою потрапляє сюди ОДРАЗУ, без порогу.
+          { promUnifiedStatus: PROM_UNIFIED_DELIVERED },
+          { createdAt: { $lt: threshold } },
+        ],
+      },
+    },
+    // ⚠️ Прапорець рахуємо ДО $sort: за полем, якого ще немає, не посортувати.
+    {
+      $addFields: {
+        npDelivered: { $eq: ['$promUnifiedStatus', PROM_UNIFIED_DELIVERED] },
+      },
+    },
+    // Вручене Поштою — вгору, далі найдовше мовчазні.
+    { $sort: { npDelivered: -1, createdAt: 1 } },
+    { $limit: 20 },
+    {
+      $project: {
+        _id: 1,
+        numberOfOrder: 1,
+        customer: { $concat: [{ $ifNull: ['$lastName', ''] }, ' ', { $ifNull: ['$firstName', ''] }] },
+        together: 1,
+        createdAt: 1,
+        // Сирий ключ, а не підпис: словник лінійки живе в адмінці, і два
+        // словники розійшлися б на першій правці.
+        promStatus: 1,
+        npDelivered: 1,
+        // Ті самі два поля, що в сайтових застряглих: картка тривоги спільна,
+        // і підпис очікування в ній один.
+        daysWaiting: {
+          $floor: { $divide: [{ $subtract: ['$$NOW', '$createdAt'] }, DAY_MS] },
+        },
+        hoursWaiting: {
+          $floor: {
+            $divide: [{ $subtract: ['$$NOW', '$createdAt'] }, 60 * 60 * 1000],
+          },
+        },
+      },
+    },
+  ]);
+}
+
 // Неоплачені онлайн-замовлення: рахунок створено, але success так і не настав.
 async function aggregateUnpaidOnline(Order) {
   const threshold = new Date(Date.now() - UNPAID_AFTER_HOURS * 60 * 60 * 1000);
@@ -613,6 +681,10 @@ async function aggregateOrdersInWork(Order, limit = 15) {
         // зрозумілу оплату («Пром-оплата»), а не наш службовий слаг 'prom'.
         source: 1,
         promPaymentName: 1,
+        // ⚠️ Статус Prom обов'язковий саме тут. Рядок цього блоку підписаний
+        // лінійкою Prom, а `status` для нього — грубе дзеркало: без цього
+        // поля прийняте замовлення показувалось би в роботі як «Нове».
+        promStatus: 1,
       },
     },
   ]);
@@ -979,6 +1051,7 @@ module.exports = {
   aggregatePromChannel,
   aggregateProcessingTime,
   aggregateStuckOrders,
+  aggregatePromStuck,
   aggregateUnpaidOnline,
   aggregateLowStock,
   aggregateOrdersInWork,

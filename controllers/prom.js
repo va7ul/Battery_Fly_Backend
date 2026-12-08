@@ -27,6 +27,8 @@ const {
   PROM_SETTABLE_STATUSES,
   PROM_FINAL_STATUSES,
   PROM_CANCELLATION_REASONS,
+  getPromStatusLabel,
+  isPromTransitionAllowed,
   setPromOrderStatus,
   savePromDeclarationId,
   fetchPromOrder,
@@ -115,11 +117,31 @@ const setPromStatus = async (req, res) => {
     );
   }
 
+  // ⚠️ Перехід звіряється з таблицею лінійки Prom, а не лише «чи закрите».
+  // Перевірка на БЕКУ, а не лише ховання кнопки: адмінка на Netlify
+  // викладається руками й може відставати, а зайвий виклик у Prom — це запис
+  // у чужу систему, після якого стан замовлення вже не наш.
+  if (!isPromTransitionAllowed(order.promStatus, status)) {
+    throw HttpError(
+      409,
+      `Перехід «${getPromStatusLabel(order.promStatus, order.status)}» → ` +
+        `«${getPromStatusLabel(status)}» у Prom не передбачений`
+    );
+  }
+
   await setPromOrderStatus({ id: order.promOrderId, status });
 
   const оновлене = await дзеркалити(order);
 
-  await logManagerJournal(order._id, 'status', PROM_ДІЇ.status(оновлене.status), admin.login);
+  // ⚠️ У журналі — підпис ЛІНІЙКИ PROM, а не наш `status`. Доти запис про
+  // прийняте замовлення звучав як «Статус у Prom: Нове»: менеджер щойно
+  // натиснув «Прийняти», а історія казала протилежне.
+  await logManagerJournal(
+    order._id,
+    'status',
+    PROM_ДІЇ.status(getPromStatusLabel(оновлене.promStatus, оновлене.status)),
+    admin.login
+  );
 
   res.status(200).json({ result: оновлене });
 };

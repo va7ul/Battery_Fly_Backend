@@ -98,10 +98,18 @@ const PROM_PAID_STATUSES = [PROM_STATUS.PAID, PROM_STATUS.DELIVERED];
 // ⚠️ status_name, який Prom присилає поруч, РОСІЙСЬКОЮ («Выполнен», «Отменен»).
 // Показуємо виключно наш підпис із цієї мапи; сирий ключ зберігаємо в
 // promStatus, сиру назву — ні.
+// ⚠️ ЦЕ ГРУБЕ МІЖКАНАЛЬНЕ ДЗЕРКАЛО, А НЕ ТЕ, ЩО БАЧИТЬ МЕНЕДЖЕР. Підпис на
+// екрані дає PROM_STATUS_LABELS нижче. Тут статус Prom зводиться до одного з
+// НАШИХ чотирьох, бо на поле `status` спираються запити, яким усе одно, з
+// якого каналу замовлення: «Замовлення в роботі» відбирає через
+// $nin: [Доставлено, Скасовано], тривоги й списки — так само. Покласти сюди
+// «Прийнятий» означало б, що жоден із цих запитів такого замовлення більше не
+// впізнає, і канал Prom залип би в роботі назавжди.
 const STATUS_MAP = {
   [PROM_STATUS.PENDING]: ORDER_STATUS.NEW,
   // «Принят» — менеджер Prom підтвердив замовлення, але це ще не гроші. Наше
-  // «Оплачено» тут було б брехнею, тож теж «Нове».
+  // «Оплачено» тут було б брехнею, тож теж «Нове». Менеджеру при цьому видно
+  // саме «Прийнятий» — див. PROM_STATUS_LABELS.
   [PROM_STATUS.RECEIVED]: ORDER_STATUS.NEW,
   [PROM_STATUS.PAID]: ORDER_STATUS.PAID,
   [PROM_STATUS.DELIVERED]: ORDER_STATUS.DELIVERED,
@@ -117,6 +125,92 @@ function mapPromStatus(statusKey) {
   // видимим, а не зникнути чи покласти прохід.
   return STATUS_MAP[statusKey] || ORDER_STATUS.NEW;
 }
+
+// ─── Лінійка статусів Prom ─────────────────────────────────────────────────
+
+// Підписи, які менеджер бачить на замовленні з Prom.
+//
+// ⚠️ ОКРЕМА ЛІНІЙКА, А НЕ ЗАМІНА STATUS_MAP, і причина не косметична.
+// «Принят» у Prom за нашим дзеркалом — це «Нове», тобто рівно те саме слово,
+// що в замовлення, якого ніхто не торкався. Менеджер натискав «Прийняти»,
+// бачив той самий чип і шукав баг там, де його немає. Тепер на екрані стоїть
+// стан Prom, а `status` лишається службовим дзеркалом для запитів.
+//
+// ⚠️ Підписи НАШІ, не status_name з Prom: той приходить російською
+// («Выполнен», «Отменен»), а вся адмінка україномовна.
+const PROM_STATUS_LABELS = {
+  [PROM_STATUS.PENDING]: 'Новий',
+  [PROM_STATUS.RECEIVED]: 'Прийнятий',
+  [PROM_STATUS.PAID]: 'Оплачений',
+  [PROM_STATUS.DELIVERED]: 'Виконаний',
+  [PROM_STATUS.CANCELED]: 'Скасований',
+  // Чернетки не імпортуються, але підпис хай буде: Prom може перевести в
+  // draft замовлення, яке ми вже завели, і чип не має показувати сирий ключ.
+  [PROM_STATUS.DRAFT]: 'Чернетка',
+};
+
+// Підпис стану Prom.
+//
+// ⚠️ Порожній promStatus падає на наш `status` — саме через цей рядок питання
+// міграції не існує взагалі: запис, якого імпорт колись не доторкнувся,
+// підписується як раніше, а не порожнім місцем.
+//
+// ⚠️ Невідомий ключ показуємо ЯК Є. Prom розширить свій enum без
+// попередження, і замовлення в такому разі мусить лишитись видимим з чужим
+// словом на чипі, а не зникнути з усіх лінійок.
+function getPromStatusLabel(promStatus, fallback = '') {
+  if (!promStatus) {
+    return fallback;
+  }
+
+  return PROM_STATUS_LABELS[promStatus] || promStatus;
+}
+
+// Куди можна перейти з кожного стану.
+//
+// ⚠️ PROM ЦИХ ПРАВИЛ НЕ ОПИСУЄ НІДЕ. У специфікації про переходи жодного
+// слова (перевірено в documentation.json: `SetOrderStatus` має лише enum), а
+// дізнатись їх напевно можна тільки записом у чужу систему на живому
+// замовленні. Таблиця складена з того, що Prom приймає, і з його поведінки на
+// 340 реальних замовленнях, де конвеєр щоразу був
+// pending → received → delivered | canceled.
+//
+// ⚠️ Останнє слово лишається за Prom, і це не формальність: він відмовляє,
+// не включивши наш id у processed_ids (див. setPromOrderStatus), і та відмова
+// доїжджає до менеджера текстом. Тобто хибний рядок цієї таблиці може лише
+// СХОВАТИ кнопку, але не вміє зробити в Prom нічого зайвого.
+const PROM_ALLOWED_TRANSITIONS = {
+  [PROM_STATUS.PENDING]: [
+    PROM_STATUS.RECEIVED,
+    PROM_STATUS.PAID,
+    PROM_STATUS.DELIVERED,
+    PROM_STATUS.CANCELED,
+  ],
+  [PROM_STATUS.RECEIVED]: [PROM_STATUS.PAID, PROM_STATUS.DELIVERED, PROM_STATUS.CANCELED],
+  [PROM_STATUS.PAID]: [PROM_STATUS.DELIVERED, PROM_STATUS.CANCELED],
+  // Закрите замовлення не оживає: Prom такий виклик просто проігнорував би.
+  [PROM_STATUS.DELIVERED]: [],
+  [PROM_STATUS.CANCELED]: [],
+  [PROM_STATUS.DRAFT]: [],
+};
+
+// ⚠️ Невідомий поточний стан → ДОЗВОЛЯЄМО. Якщо ми не розуміємо, де
+// замовлення стоїть (новий ключ у Prom, порожній promStatus), вирішувати має
+// Prom, а не наша здогадка: інакше одне незнайоме значення замкнуло б
+// замовлення намертво, і зняти його з місця не було б як узагалі.
+function isPromTransitionAllowed(from, to) {
+  const дозволені = PROM_ALLOWED_TRANSITIONS[from];
+
+  return дозволені ? дозволені.includes(to) : true;
+}
+
+// «Вручено» очима Prom — значення delivery_provider_data.unified_status.
+//
+// ⚠️ Поля НЕМА в специфікації (перевірено: у `delivery_provider_data` описано
+// лише provider, type, warehouse-id і declaration_number). Воно приходить
+// живим API і є єдиною ознакою відправки, бо статусу «Відправлено» в Prom не
+// існує. Тому значення лежить константою, а не рядком по коду.
+const PROM_UNIFIED_DELIVERED = 'delivered';
 
 // Чернетку не імпортуємо: в кабінеті Prom це ще не замовлення.
 function isImportablePromOrder(promOrder) {
@@ -664,8 +758,13 @@ async function updatePromStock(позиції) {
 
       const причина = помилки[id] || помилки[String(id)];
 
+      // ⚠️ Рядок віддаємо ЯК Є, без JSON.stringify. Prom найчастіше присилає
+      // саме рядок («Товар знято з публікації»), і stringify додавав до нього
+      // лапки — менеджер читав їх разом із текстом, як частину помилки.
+      // Об'єкт чи масив усе ще перетворюємо: інакше в чип поїхало б
+      // «[object Object]», і причину не дізнався б ніхто.
       результат.errors[id] = причина
-        ? JSON.stringify(причина)
+        ? (typeof причина === 'string' ? причина : JSON.stringify(причина))
         : 'Prom не підтвердив оновлення (немає в processed_ids)';
     });
   }
@@ -744,6 +843,11 @@ module.exports = {
   PROM_PAYMENT,
   PROM_SOURCE,
   PROM_STATUS,
+  PROM_STATUS_LABELS,
+  getPromStatusLabel,
+  PROM_ALLOWED_TRANSITIONS,
+  isPromTransitionAllowed,
+  PROM_UNIFIED_DELIVERED,
   PROM_PAYMENT_STATUS,
   PROM_PAID_STATUSES,
   promClient,

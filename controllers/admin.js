@@ -1236,6 +1236,7 @@ const getDashboard = async (req, res) => {
     processing,
     prevProcessing,
     stuckOrders,
+    promStuck,
     unpaidOnline,
     lowStock,
     ordersInWork,
@@ -1252,6 +1253,7 @@ const getDashboard = async (req, res) => {
     dashboard.aggregateProcessingTime(Order, range.from, range.to),
     dashboard.aggregateProcessingTime(Order, range.previous.from, range.previous.to),
     dashboard.aggregateStuckOrders(Order),
+    dashboard.aggregatePromStuck(Order),
     dashboard.aggregateUnpaidOnline(Order),
     dashboard.aggregateLowStock(Product, ProductZbirky),
     dashboard.aggregateOrdersInWork(Order),
@@ -1351,6 +1353,10 @@ const getDashboard = async (req, res) => {
       alerts: {
         unpaidOnline,
         stuckOrders,
+        // Застрягле в Prom — окремий список, а не домішка до stuckOrders:
+        // станів там два своїх, і порада менеджеру інша (рушити статус у
+        // Prom, а не подзвонити клієнту).
+        promStuck,
         lowStock,
       },
       ordersInWork,
