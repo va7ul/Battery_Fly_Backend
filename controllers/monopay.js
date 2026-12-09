@@ -8,6 +8,7 @@ const {
 const { monopayPost, buildCreatePayload, buildOrderIdPayload, buildReturnPayload, verifyCallbackSignature } = require('../helpers/monopay');
 const { Order } = require('../models/order');
 const { attachContactToOrder } = require('../helpers/contacts');
+const { перевіритиНаявність, поясненняНестачі } = require('../helpers/stock');
 const { logOrderCreated } = require('../helpers/activities');
 const { NumberOfOrders } = require('../models/numberOfOrders');
 
@@ -26,6 +27,15 @@ const createMonopayOrder = async (req, res) => {
     // може відставати — тож рішення ухвалюється тут.
     if (!isPaymentEnabled(await getSettings(), 'monopay_parts')) {
         throw HttpError(400, 'Цей спосіб оплати тимчасово недоступний');
+    }
+
+    // ⚠️ Наявність — ТЕЖ до інкременту номера, і з тієї самої причини.
+    // Перевіряє лише ємності з рядками: товар без ємнісного обліку живе зі
+    // старим числом і сюди не потрапляє (див. helpers/stock.js).
+    const нестача = await перевіритиНаявність(req.body.cartItems);
+
+    if (нестача.length > 0) {
+        throw HttpError(400, `Товар закінчився: ${поясненняНестачі(нестача)}. Оновіть кошик.`);
     }
 
     const number = await NumberOfOrders.findOne({});

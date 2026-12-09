@@ -19,6 +19,7 @@ const {
 } = require('../helpers/acquiring');
 const { Order } = require('../models/order');
 const { attachContactToOrder } = require('../helpers/contacts');
+const { перевіритиНаявність, поясненняНестачі } = require('../helpers/stock');
 const { logOrderCreated } = require('../helpers/activities');
 const { NumberOfOrders } = require('../models/numberOfOrders');
 const { PromoCode } = require('../models/promoCode');
@@ -85,6 +86,15 @@ const createAcquiringOrder = async (req, res) => {
     // може відставати — тож рішення ухвалюється тут.
     if (!isPaymentEnabled(await getSettings(), 'card_online')) {
         throw HttpError(400, 'Цей спосіб оплати тимчасово недоступний');
+    }
+
+    // ⚠️ Наявність — ТЕЖ до інкременту номера, і з тієї самої причини.
+    // Перевіряє лише ємності з рядками: товар без ємнісного обліку живе зі
+    // старим числом і сюди не потрапляє (див. helpers/stock.js).
+    const нестача = await перевіритиНаявність(req.body.cartItems);
+
+    if (нестача.length > 0) {
+        throw HttpError(400, `Товар закінчився: ${поясненняНестачі(нестача)}. Оновіть кошик.`);
     }
 
     const number = await NumberOfOrders.findOne({});

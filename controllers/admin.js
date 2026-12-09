@@ -35,6 +35,7 @@ const {
 const {
   applyStockChange,
   прибратиПохіднийЗалишок,
+  перерахуватиСуму,
   звестиРядки,
   рядкиДляНового,
 } = require('../helpers/stock');
@@ -250,6 +251,28 @@ const addProduct = async (req, res) => {
   res.status(200).json({ addResult })
 };
 
+// Товарне число ємнісного товару — ПОХІДНЕ: сума рядків capacityStock.
+//
+// ⚠️ Перерахунок БЕЗУМОВНИЙ, а не лише коли змінився набір ємностей.
+// Міграція init-capacity-stock свідомо не чіпала `quantity`, тож на більшості
+// збірок воно досі зі старих часів: 5000 при сумі рядків нуль. Доки його
+// ніхто не перераховує, картка показує одне, склад має інше, а сайт і
+// дашборд читають саме це застаріле число.
+//
+// Повертає перечитаний документ: без цього форма після збереження показала б
+// стару суму, і менеджер вирішив би, що число не зберіглось.
+async function звестиПохіднийЗалишок(Model, збережене) {
+  const рядки = збережене && збережене.capacityStock;
+
+  if (!Array.isArray(рядки) || рядки.length === 0) {
+    return збережене;
+  }
+
+  await перерахуватиСуму(Model, збережене._id);
+
+  return Model.findById(збережене._id);
+}
+
 const editProduct = async (req, res) => {
   console.log("editProduct")
     
@@ -293,11 +316,13 @@ const editProduct = async (req, res) => {
   // ⚠️ Раніше тут було ДВА res.json підряд: гілка з файлами відповідала й не
   // робила return, тож далі йшов другий запис у базу і другий res.json —
   // Express писав ERR_HTTP_HEADERS_SENT у лог на кожне збереження з фото.
-  const editResult = await Product.findOneAndUpdate({ codeOfGood: id }, updateFields, { new: true })
+  let editResult = await Product.findOneAndUpdate({ codeOfGood: id }, updateFields, { new: true })
 
   if (!editResult) {
     throw HttpError(500, 'Internal server eror, write code in DB');
   }
+
+  editResult = await звестиПохіднийЗалишок(Product, editResult);
 
   // Прибирання хмари — ПІСЛЯ успішного запису: якщо оновлення впаде, фото ще
   // потрібні товару.
@@ -426,11 +451,13 @@ const editProductZbirky = async (req, res) => {
   // ⚠️ Раніше тут було ДВА res.json підряд: гілка з файлами відповідала й не
   // робила return, тож далі йшов другий запис у базу і другий res.json —
   // Express писав ERR_HTTP_HEADERS_SENT у лог на кожне збереження з фото.
-  const editResult = await ProductZbirky.findOneAndUpdate({ codeOfGood: id }, updateFields, { new: true })
+  let editResult = await ProductZbirky.findOneAndUpdate({ codeOfGood: id }, updateFields, { new: true })
 
   if (!editResult) {
     throw HttpError(500, 'Internal server eror, write code in DB');
   }
+
+  editResult = await звестиПохіднийЗалишок(ProductZbirky, editResult);
 
   // Прибирання хмари — ПІСЛЯ успішного запису: якщо оновлення впаде, фото ще
   // потрібні товару.
