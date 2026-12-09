@@ -35,7 +35,7 @@ const {
   fetchPromCatalog,
   buildPromUpdate,
 } = require('../helpers/prom');
-const { перерахуватиСуму } = require('../helpers/stock');
+const { перерахуватиСуму, рядкиДляНового } = require('../helpers/stock');
 const { logManagerJournal, PROM_ДІЇ } = require('../helpers/activities');
 const { getSettings, getMissingSenderFields } = require('../helpers/settings');
 const { створитиНакладнуЗаАдресою } = require('../helpers/ttn');
@@ -525,6 +525,53 @@ function рядкиТовару(товар, collection) {
   }));
 }
 
+// Переконатись, що в товару є рядки залишку, і знайти серед них потрібний.
+//
+// ⚠️ Рядки заводяться ВСІ ОДРАЗУ, за всіма ємностями товару, а не один під
+// запис. Товарний `quantity` у ємнісного товару — сума рядків
+// (helpers/stock.js), тож один-єдиний рядок означав би, що решта ємностей
+// рахується нулем: товар із тринадцятьма ємностями після запису в одну
+// показав би на сайті її кількість як увесь свій залишок.
+//
+// ⚠️ Самі числа тут НЕ вигадуються: нові рядки — нулі, а справжні значення
+// кладе той самий запит, що викликав цю функцію. Картка товару шле їх усі
+// разом саме тому, що інакше решта ємностей залишилась би з нулями, і
+// менеджер дізнався б про це зі скарги покупця.
+//
+// ⚠️ Повертає ключ ТАК, ЯК ВІН ЛЕЖИТЬ У БАЗІ. Ключ із форми проходить через
+// Number() («11,60» → «11.6»), а в базі може лежати «11.60» — arrayFilters
+// порівнює рядки побайтово й на такій парі не знайшов би нічого.
+async function забезпечитиРядки(Model, _id, capacityKey) {
+  const товар = await Model.findById(_id).lean();
+
+  if (!товар) {
+    throw HttpError(404, 'Товар не знайдено');
+  }
+
+  let рядки = товар.capacityStock || [];
+
+  if (рядки.length === 0) {
+    const ключі = Object.keys(товар.capacity || {});
+
+    if (ключі.length === 0) {
+      throw HttpError(409, `У товару «${товар.name}» немає ємностей — залишок у нього товарний`);
+    }
+
+    рядки = рядкиДляНового(ключі);
+
+    await Model.updateOne({ _id }, { $set: { capacityStock: рядки } });
+  }
+
+  const шукане = Number(capacityKey);
+  const знайдений = рядки.find(р => Number(р.key) === шукане);
+
+  if (!знайдений) {
+    throw HttpError(404, `Не знайдено ємність «${capacityKey}» у товарі «${товар.name}»`);
+  }
+
+  return { ключ: знайдений.key };
+}
+
 const getPromMapping = async (req, res) => {
   const { token } = req.user;
   const admin = await Admin.findOne({ token });
@@ -605,6 +652,14 @@ const updatePromMapping = async (req, res) => {
     const $set = {};
 
     if (рядок.capacityKey) {
+      // ⚠️ Спершу переконуємось, що рядки взагалі Є, і лише потім пишемо.
+      //
+      // Без цього запис по ємності в товар, якого не торкнулась міграція,
+      // ТИХО НЕ РОБИВ НІЧОГО: arrayFilters не знаходив елемента, але
+      // matchedCount дорівнював одиниці (документ же знайшовся), помилки не
+      // було, і менеджер бачив «збережено» на числах, яких ніхто не записав.
+      const набір = await забезпечитиРядки(Model, рядок._id, рядок.capacityKey);
+
       // ⚠️ arrayFilters, а не крапковий шлях: ключ може бути дробовим
       // («11.6»), і Mongo розібрав би крапку як вкладеність.
       if (залишокЗаданий) $set['capacityStock.$[el].quantity'] = кількість;
@@ -616,15 +671,11 @@ const updatePromMapping = async (req, res) => {
       // тож наступний прохід мусить відправити його заново.
       if (залишокЗаданий) $set['capacityStock.$[el].syncedQuantity'] = null;
 
-      const { matchedCount } = await Model.updateOne(
+      await Model.updateOne(
         { _id: рядок._id },
         { $set },
-        { arrayFilters: [{ 'el.key': рядок.capacityKey }] }
+        { arrayFilters: [{ 'el.key': набір.ключ }] }
       );
-
-      if (matchedCount === 0) {
-        throw HttpError(404, `Не знайдено ємність «${рядок.capacityKey}»`);
-      }
 
       if (залишокЗаданий) {
         await перерахуватиСуму(Model, рядок._id);
