@@ -613,6 +613,11 @@ const getOrders = async (req, res) => {
           // показує назву першого товару й кількість, і для Prom брати їх
           // більше нізвідки (cartItems у таких замовлень порожній).
           promProducts: order.promProducts,
+          // ⚠️ Отримувач потрібен саме в СПИСКУ: з нього малюється бірка
+          // «Інший отримувач», і сенс бірки в тому, щоб менеджер побачив це
+          // ще в переліку — до того, як відкрив картку й натиснув «Створити
+          // ТТН».
+          promRecipient: order.promRecipient,
           promDeclarationNumber: order.promDeclarationNumber,
           promTtnSource: order.promTtnSource,
           promTtnAccepted: order.promTtnAccepted,
