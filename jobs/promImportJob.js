@@ -9,6 +9,7 @@ const {
   buildOrderFromProm,
   buildPromUpdate,
   updatePromStock,
+  покупець,
   PROM_PAGE_LIMIT,
   PROM_STATUS,
   PROM_FINAL_STATUSES,
@@ -214,10 +215,15 @@ async function оновити(наявне, promOrder) {
   // створення клієнта впало. Прив'язуємо лише якщо прив'язки НЕМА — наявну не
   // чіпаємо, її міг виставити менеджер руками.
   if (!наявне.contactId) {
+    // ⚠️ Склеюємо за телефоном ПОКУПЦЯ, а не за тим, що лежить на верхньому
+    // рівні замовлення: там Prom віддає дані отримувача. Доти клієнтом CRM
+    // ставала людина, яка просто забирала посилку.
+    const { first, last, phone } = покупець(promOrder);
+
     const contactId = await attachContactToOrder({
-      tel: promOrder.phone || (promOrder.client || {}).phone || '',
-      firstName: (promOrder.client || {}).first_name || '',
-      lastName: (promOrder.client || {}).last_name || '',
+      tel: phone,
+      firstName: first,
+      lastName: last,
       email: promOrder.email || '',
       type: 'prom',
     });

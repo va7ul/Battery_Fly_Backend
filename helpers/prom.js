@@ -417,14 +417,63 @@ async function fetchPromOrdersPage({ lastId, lastModifiedFrom, limit = PROM_PAGE
 
 // ─── Складання нашого замовлення ───────────────────────────────────────────
 
-function fullName(promOrder) {
+// ПОКУПЕЦЬ — той, хто оформив замовлення.
+//
+// ⚠️ Беремо з `client`, і це не те саме, що верхній рівень. Prom дає ТРИ
+// різні набори:
+//   client                      — власник акаунта Prom; це і є покупець;
+//   client_first_name / phone   — те, що ввели на оформленні, тобто ОТРИМУВАЧ
+//                                 (збігається з delivery_recipient у 334
+//                                 замовленнях із 340);
+//   delivery_recipient          — отримувач посилки.
+//
+// ⚠️ Доти ім'я бралося з `client`, а телефон — з верхнього рівня, і виходила
+// СУМІШ: ім'я покупця з телефоном отримувача. Накладна через це виписувалась
+// на ім'я однієї людини з номером іншої — у 13 замовленнях із 340.
+//
+// Запасні значення лишаються: у вибірці `client` порожнім не був жодного
+// разу, але замовлення без покупця має приїхати з хоч якимось іменем, а не з
+// прочерком.
+function покупець(promOrder) {
   const client = promOrder.client || {};
   const recipient = promOrder.delivery_recipient || {};
 
-  const first = client.first_name || promOrder.client_first_name || recipient.first_name || '';
-  const last = client.last_name || promOrder.client_last_name || recipient.last_name || '';
+  return {
+    first: client.first_name || promOrder.client_first_name || recipient.first_name || '',
+    last: client.last_name || promOrder.client_last_name || recipient.last_name || '',
+    phone: client.phone || promOrder.phone || recipient.phone || '',
+  };
+}
 
-  return { first, last };
+// ОТРИМУВАЧ — кому Пошта має віддати посилку.
+//
+// ⚠️ Повертає null, якщо отримувача не задано. Об'єкт delivery_recipient
+// приходить ЗАВЖДИ (340 із 340), але в 4 замовленнях він порожній — ні імені,
+// ні телефону. Порожній отримувач і відсутній для нас одне й те саме: ТТН
+// тоді виписується на покупця.
+//
+// ⚠️ Поля НЕ порівнюємо з покупцем тут. «Отримувач збігається з покупцем» —
+// питання показу (бірка «Інший отримувач»), а не зберігання: збережений
+// отримувач має лишатись тим, що сказав Prom, навіть коли він той самий.
+function отримувач(promOrder) {
+  const r = promOrder.delivery_recipient || {};
+
+  const lastName = String(r.last_name || '').trim();
+  const firstName = String(r.first_name || '').trim();
+  const middleName = String(r.second_name || '').trim();
+  const phone = String(r.phone || '').trim();
+
+  if (!lastName && !firstName && !phone) {
+    return null;
+  }
+
+  return {
+    lastName,
+    firstName,
+    middleName,
+    name: [lastName, firstName, middleName].filter(Boolean).join(' '),
+    phone,
+  };
 }
 
 // Місто й «відділення» для показу в картці.
@@ -477,7 +526,7 @@ function buildPromProducts(promOrder) {
 // історія з квітня злетілась би в дату першого проходу, і дашборд за
 // періодами разом із сортуванням списку за датою показували б дурницю.
 function buildOrderFromProm(promOrder) {
-  const { first, last } = fullName(promOrder);
+  const { first, last, phone } = покупець(promOrder);
   const { city, warehouse } = деЗабирати(promOrder);
   const promStatus = promOrder.status;
   const сума = parsePromPrice(promOrder.full_price);
@@ -499,14 +548,21 @@ function buildOrderFromProm(promOrder) {
       promOrder.cpa_commission && promOrder.cpa_commission.is_refunded
     ),
 
+    // ⚠️ Тут і далі — ПОКУПЕЦЬ. Це той самий зміст, що в сайтових
+    // замовленнях: той, хто оформив. Кому віддати посилку — окреме поле
+    // promRecipient нижче.
     firstName: first || '—',
     lastName: last || '—',
     // ⚠️ Пошти немає у 170 замовленнях із 200 — у Prom це необов'язкове поле.
     // Порожній рядок, а не вигаданий placeholder: фальшива адреса поїхала б у
     // CRM і могла б склеїти клієнта з чужим акаунтом.
     email: promOrder.email || '',
-    tel: promOrder.phone || (promOrder.client || {}).phone || '',
+    tel: phone,
     comment: promOrder.client_notes || '',
+
+    // Отримувач, якщо покупець указав іншу людину. null — отримувач не
+    // заданий, і накладна виписується на покупця.
+    promRecipient: отримувач(promOrder),
 
     total: сума,
     together: сума,
@@ -782,6 +838,10 @@ async function updatePromStock(позиції) {
 const ОНОВЛЮВАНІ_ПОЛЯ = [
   'status',
   'promStatus',
+  // ⚠️ Отримувач оновлюваний: покупець може змінити його в Prom, і ми мусимо
+  // це побачити ДО того, як випишемо накладну. Порожній (null) теж
+  // записується — отримувача справді прибрали, і ТТН має впасти на покупця.
+  'promRecipient',
   'promPaymentStatus',
   'promPaymentName',
   'promCommission',
@@ -871,5 +931,7 @@ module.exports = {
   PROM_STOCK_BATCH,
   buildOrderFromProm,
   buildPromUpdate,
+  покупець,
+  отримувач,
   ОНОВЛЮВАНІ_ПОЛЯ,
 };

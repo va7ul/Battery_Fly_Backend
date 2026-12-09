@@ -223,6 +223,42 @@ async function адресаProm(order) {
 const номерНакладноїProm = promOrder =>
   ((promOrder && promOrder.delivery_provider_data) || {}).declaration_number || '';
 
+// Кому Пошта має віддати посилку.
+//
+// ⚠️ ОТРИМУВАЧ, а не покупець, і це головне в цьому файлі після перевірок
+// відповіді Prom. Покупець і отримувач — різні люди в 13 замовленнях із 340,
+// і доти накладна виписувалась на покупця: людина приходила у відділення за
+// посилкою, оформленою на чуже ім'я.
+//
+// ⚠️ Телефон теж ЙОГО. Пошта шле SMS про прибуття саме на RecipientsPhone, і
+// номер покупця тут означав би, що про посилку дізнається не той, хто по неї
+// приїде.
+//
+// Отримувача немає (у Prom його не задали) — виписуємо на покупця, як і раніше.
+//
+// ⚠️ Вимагаємо і ПІБ, і телефон разом. Напівзаповненого отримувача в живих
+// даних немає жодного (перевірено на всіх 340: або є і ім'я, і номер, або
+// немає нічого), а накладна на ім'я без номера — це посилка, про яку людина
+// не дізнається: SMS про прибуття Пошта шле саме на телефон отримувача.
+function комуВіддати(order) {
+  const r = order.promRecipient;
+
+  if (r && (r.lastName || r.firstName) && r.phone) {
+    return {
+      lastName: r.lastName,
+      firstName: r.firstName,
+      middleName: r.middleName,
+      phone: r.phone,
+    };
+  }
+
+  return {
+    firstName: order.firstName,
+    lastName: order.lastName,
+    phone: order.tel,
+  };
+}
+
 const createPromTtn = async (req, res) => {
   const { order, admin } = await знайти(req);
 
@@ -333,11 +369,7 @@ const createPromTtn = async (req, res) => {
         manual,
         city,
         warehouse,
-        отримувач: {
-          firstName: order.firstName,
-          lastName: order.lastName,
-          phone: order.tel,
-        },
+        отримувач: комуВіддати(order),
       });
 
       номер = створена.ttn;
