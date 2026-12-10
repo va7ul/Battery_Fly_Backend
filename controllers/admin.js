@@ -1298,6 +1298,16 @@ const getDashboard = async (req, res) => {
     dashboard.aggregatePromChannel(Order, range.previous.from, range.previous.to),
   ]);
 
+  // ⚠️ Пульс — ПО ВСІХ ПЛОЩАДКАХ разом (сайт + Prom). Доти верхні
+  // картки показували лише сайт, хоча нижче, у картках каналів, поруч стояв
+  // виторг Prom: «Виторг 17 000» над «Prom.ua 18 200» читалось як помилка
+  // підрахунку, а не як «це різні зрізи».
+  //
+  // Розбивка по каналах нижче лишається незмінною — вона й далі бере ті самі
+  // `totals` і `promChannel`.
+  const pulseTotals = dashboard.sumChannels(totals, promChannel);
+  const prevPulseTotals = dashboard.sumChannels(prevTotals, prevPromChannel);
+
   // Оптовість — статус клієнта, а не властивість періоду, тож один і той
   // самий список годує і бейдж «опт» у топі, і секцію зниклих.
   const wholesaleKeys = new Set(wholesaleCustomers.map(customer => customer._id));
@@ -1327,18 +1337,21 @@ const getDashboard = async (req, res) => {
         // помилка: ділити показаний виторг на показану кількість замовлень
         // більше не можна.
         revenue: {
-          value: totals.revenue,
-          count: totals.paidOrdersCount,
-          change: dashboard.percentChange(totals.revenue, prevTotals.revenue),
+          value: pulseTotals.revenue,
+          count: pulseTotals.paidOrdersCount,
+          change: dashboard.percentChange(pulseTotals.revenue, prevPulseTotals.revenue),
         },
         ordersCount: {
-          value: totals.ordersCount,
-          change: dashboard.percentChange(totals.ordersCount, prevTotals.ordersCount),
+          value: pulseTotals.ordersCount,
+          change: dashboard.percentChange(
+            pulseTotals.ordersCount,
+            prevPulseTotals.ordersCount
+          ),
         },
         avgCheck: {
-          value: totals.avgCheck,
-          count: totals.paidOrdersCount,
-          change: dashboard.percentChange(totals.avgCheck, prevTotals.avgCheck),
+          value: pulseTotals.avgCheck,
+          count: pulseTotals.paidOrdersCount,
+          change: dashboard.percentChange(pulseTotals.avgCheck, prevPulseTotals.avgCheck),
         },
         // hours === null означає "даних ще нема" (жодного замовлення з
         // deliveredAt у періоді), а не нуль годин.
