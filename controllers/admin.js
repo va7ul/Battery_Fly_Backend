@@ -1497,6 +1497,7 @@ const updateShopSettings = async (req, res) => {
     npSender,
     npDefaults,
     paymentMethods,
+    chatTelegramEnabled,
   } = req.body;
 
   // ⚠️ Магазин без жодного способу оплати не може прийняти замовлення взагалі.
@@ -1529,6 +1530,16 @@ const updateShopSettings = async (req, res) => {
     PAYMENT_METHOD_KEYS.forEach(key => {
       settings.paymentMethods[key] = наступні[key];
     });
+  }
+
+  // Сповіщення чату — простий прапорець: вимикає розсилку, не чіпаючи
+  // дзеркало й бейдж в адмінці.
+  if (chatTelegramEnabled !== undefined) {
+    if (typeof chatTelegramEnabled !== 'boolean') {
+      throw HttpError(400, 'chatTelegramEnabled має бути true або false');
+    }
+
+    settings.chatTelegramEnabled = chatTelegramEnabled;
   }
 
   if (prepaymentPercent !== undefined) {

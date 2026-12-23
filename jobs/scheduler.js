@@ -2,6 +2,7 @@ const cron = require('node-cron');
 
 const { runNpTracking } = require('./npTrackingJob');
 const { runPromImport } = require('./promImportJob');
+const { runPromChatSync } = require('./promChatJob');
 
 // Щогодини з 7:00 до 21:00 за Києвом.
 //
@@ -26,6 +27,15 @@ const РОЗКЛАД = '0 7-21 * * *';
 // Ціна запитів мізерна: між проходами змінюється кілька замовлень, і
 // last_modified_from робить пачку майже порожньою.
 const РОЗКЛАД_PROM = '*/10 * * * *';
+
+// Чат — кожні три хвилини й цілодобово.
+//
+// ⚠️ Частіше за замовлення, і це не примха: покупець, який щойно
+// написав «оплатив», чекає відповіді зараз, а не за десять хвилин. Ціна
+// прохода мізерна — ковзне вікно на годину віддає одну-дві сторінки по 20
+// повідомлень, а частіше трьох хвилин немає сенсу: швидше за це менеджер
+// однаково не відповідає.
+const РОЗКЛАД_CHAT = '*/3 * * * *';
 
 const ЧАСОВИЙ_ПОЯС = 'Europe/Kyiv';
 
@@ -67,7 +77,8 @@ function startScheduler() {
   return {
     npTracking: зареєструвати('трекінг Нової Пошти', РОЗКЛАД, runNpTracking),
     promImport: зареєструвати('імпорт із Prom', РОЗКЛАД_PROM, runPromImport),
+    promChat: зареєструвати('чат Prom', РОЗКЛАД_CHAT, runPromChatSync),
   };
 }
 
-module.exports = { startScheduler, РОЗКЛАД, РОЗКЛАД_PROM, ЧАСОВИЙ_ПОЯС };
+module.exports = { startScheduler, РОЗКЛАД, РОЗКЛАД_PROM, РОЗКЛАД_CHAT, ЧАСОВИЙ_ПОЯС };

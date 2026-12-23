@@ -309,6 +309,51 @@ async function notifyNewPromOrder(order) {
   }
 }
 
+// Нові повідомлення в чаті Prom — ОДНИМ листом за прохід крона.
+//
+// ⚠️ Групування не косметика. Десять покупців за три хвилини — це
+// десять окремих тривог у телефоні, після яких Telegram вимикають, і
+// наступне справді важливе повідомлення вже ніхто не побачить.
+//
+// ⚠️ Тексту покупця тут рівно стільки, щоб зрозуміти, чи треба бігти
+// до комп'ютера. Повну розмову читають в адмінці — вона й лишається єдиним
+// місцем, де на неї можна відповісти.
+function buildChatMessage(items, межа) {
+  const усього = items.reduce((сума, item) => сума + (item.count || 1), 0);
+  const заголовок =
+    items.length === 1
+      ? '💬 <b>Нове повідомлення в чаті Prom</b>'
+      : `💬 <b>Нові повідомлення в чаті Prom</b> — ${усього} від ${items.length}`;
+
+  const рядки = items.slice(0, межа).map(item => {
+    const замовлення = item.orderNumber ? ` (замовлення №${escapeHtml(item.orderNumber)})` : '';
+    const скільки = item.count > 1 ? ` ×${item.count}` : '';
+    const текст = String(item.snippet || '').slice(0, 160);
+
+    return `• <b>${escapeHtml(item.buyerName)}</b>${замовлення}${скільки}: ${escapeHtml(текст)}`;
+  });
+
+  if (items.length > межа) {
+    рядки.push(`…і ще ${items.length - межа}`);
+  }
+
+  return [заголовок, '', ...рядки].join('\n');
+}
+
+async function notifyPromChat(items, межа = 5) {
+  if (!items || items.length === 0) {
+    return false;
+  }
+
+  try {
+    return await sendTelegramMessage(buildChatMessage(items, межа));
+  } catch (error) {
+    console.error('[telegram] prom chat notification failed:', error.message);
+
+    return false;
+  }
+}
+
 // Проблема з доставкою: відмова, повернення, припинене зберігання.
 //
 // ⚠️ Єдиний вихід трекінгу «назовні». Решта того, що знаходить крон, лягає в
@@ -388,6 +433,8 @@ async function notifyNewFeedback(feedback) {
 }
 
 module.exports = {
+  buildChatMessage,
+  notifyPromChat,
   sendTelegramMessage,
   buildOrderMessage,
   buildPromOrderMessage,

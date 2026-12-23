@@ -3,6 +3,7 @@ const { validateBody, authAdm, upload, uploadProductImages } = require('../../mi
 const { schemas } = require('../../models/admin');
 const ctrl = require('../../controllers/admin');
 const promCtrl = require('../../controllers/prom');
+const chatCtrl = require('../../controllers/chat');
 
 const router = express.Router();
 
@@ -115,6 +116,18 @@ router.post('/orders/:numberOfOrder/journal', authAdm, ctrl.createOrderJournalNo
 // Внутрішня примітка — одне поточне значення замовлення (історія — у журналі).
 router.patch('/orders/:numberOfOrder/note', authAdm, ctrl.setOrderNote);
 router.post('/contacts/:id/activities', authAdm, ctrl.createContactActivity);
+
+// Чат із покупцями Prom.
+//
+// ⚠️ Під /adm і за authAdm, хоч у ТЗ шлях писався як /api/chat: усе,
+// що ходить у Prom нашим токеном, живе за адмінською автентифікацією. Чат —
+// це листування з покупцями й право писати їм від імені магазину; відкритий
+// шлях тут був би дірою, а не зручністю.
+router.get('/chat/rooms', authAdm, chatCtrl.getChatRooms);
+// Перед /chat/rooms/:roomIdent — щоб лічильник не читався як ident діалогу.
+router.get('/chat/unread-count', authAdm, chatCtrl.getChatUnreadCount);
+router.get('/chat/rooms/:roomIdent/history', authAdm, chatCtrl.getChatHistory);
+router.post('/chat/rooms/:roomIdent/send', authAdm, chatCtrl.sendChatReply);
 
 
 
