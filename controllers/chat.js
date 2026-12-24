@@ -11,6 +11,7 @@
 const { ChatRoom } = require('../models/chatRoom');
 const {
   fetchChatMessages,
+  fetchAttachment,
   sendChatMessage,
   normalizeMessage,
   снапшот,
@@ -180,6 +181,100 @@ const sendChatReply = async (req, res) => {
   res.status(200).json({ result: { messageId, room: toRoomPayload(room) } });
 };
 
+// ── Файл вкладення ──
+//
+// ⚠️ Проксі, а не посилання. komora.prom.ua віддає файл ЛИШЕ з Bearer-токеном
+// Prom (без нього 401), а цей токен не має права опинитись у браузері. Тож
+// картинку тягне бек, а менеджер авторизується вже перед нами.
+//
+// ⚠️ Перевірка форми uid — обов'язкова, не косметична. Без неї значення на
+// кшталт '../../orders/list' зробило б із ручки проксі в довільні шляхи
+// komora під нашим токеном. Пускаємо лише UUID, саме в такому вигляді Prom
+// їх і віддає.
+//
+// ⚠️ Звірити uid зі збереженими повідомленнями ми НЕ можемо: дзеркало тримає
+// діалоги, а не їхні повідомлення (історія завжди читається з Prom наживо).
+// Захист тут — authAdm плюс те, що токен бачить файли лише нашого магазину.
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// ⚠️ komora кладе ім'я файлу в заголовок БАЙТАМИ UTF-8, а HTTP-заголовки
+// читаються як latin1 — «Крас.pdf» приїжджає як «ÐšÑ€Ð°Ñ.pdf». Так воно й
+// збереглося б на диск менеджера. Повертаємо байти назад у UTF-8 і додаємо
+// filename* (RFC 5987) — саме його браузери беруть першим.
+function виправитиІмя(disposition) {
+  if (!disposition) {
+    return null;
+  }
+
+  const знайдене = /filename="([^"]*)"/i.exec(disposition);
+
+  if (!знайдене) {
+    return disposition;
+  }
+
+  const імя = Buffer.from(знайдене[1], 'latin1').toString('utf8');
+  // Запасний варіант для старих клієнтів: без не-ASCII і без лапок.
+  const простий = імя.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '');
+
+  return `attachment; filename="${простий}"; filename*=UTF-8''${encodeURIComponent(імя)}`;
+}
+
+const getChatAttachment = async (req, res) => {
+  const { uid } = req.params;
+
+  if (!UUID.test(String(uid || ''))) {
+    throw HttpError(400, 'Невірний ідентифікатор вкладення');
+  }
+
+  let відповідь;
+
+  try {
+    відповідь = await fetchAttachment(uid, { range: req.headers.range });
+  } catch (error) {
+    // ⚠️ code, а потім message: при обриві з'єднання axios кидає помилку з
+    // ПОРОЖНІМ message, і без коду менеджер отримував би «Не вдалось отримати
+    // файл з Prom: » — рядок, який не каже нічого ні йому, ні в лозі.
+    throw HttpError(502, `Не вдалось отримати файл з Prom: ${error.code || error.message || 'зв’язку немає'}`);
+  }
+
+  if (відповідь.status === 404) {
+    throw HttpError(404, 'Файл не знайдено');
+  }
+
+  if (відповідь.status >= 400) {
+    throw HttpError(502, `Prom відмовив у файлі (${відповідь.status})`);
+  }
+
+  // Заголовки komora переносимо як є: content-type визначає, чим браузер це
+  // відкриє, content-disposition несе справжнє ім'я файлу, accept-ranges і
+  // content-range потрібні, щоб перемотування великого файлу працювало.
+  ['content-type', 'content-length', 'accept-ranges', 'content-range'].forEach(назва => {
+    const значення = відповідь.headers[назва];
+
+    if (значення) {
+      res.setHeader(назва, значення);
+    }
+  });
+
+  const імя = виправитиІмя(відповідь.headers['content-disposition']);
+
+  if (імя) {
+    res.setHeader('content-disposition', імя);
+  }
+
+  // Файли незмінні (uid = конкретний файл), тож кеш довгий і приватний:
+  // приватний — бо це листування покупця, і спільним проксі його кешувати
+  // не можна.
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  res.status(відповідь.status === 206 ? 206 : 200);
+
+  // ⚠️ Помилку потоку гасимо тут: обрив з боку komora не має валити процес
+  // незловленим 'error' на стрімі.
+  відповідь.data.on('error', () => res.destroy());
+
+  відповідь.data.pipe(res);
+};
+
 // ── Лічильник для бейджа меню ──
 const getChatUnreadCount = async (req, res) => {
   const count = await ChatRoom.countDocuments({
@@ -192,6 +287,7 @@ const getChatUnreadCount = async (req, res) => {
 module.exports = {
   getChatRooms: ctrlWrapper(getChatRooms),
   getChatHistory: ctrlWrapper(getChatHistory),
+  getChatAttachment: ctrlWrapper(getChatAttachment),
   sendChatReply: ctrlWrapper(sendChatReply),
   getChatUnreadCount: ctrlWrapper(getChatUnreadCount),
 };

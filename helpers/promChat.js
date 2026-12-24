@@ -1,3 +1,4 @@
+const axios = require('axios');
 const { promClient } = require('./prom');
 
 // Чат Prom: читання діалогів, історії й надсилання відповіді.
@@ -16,6 +17,10 @@ const { promClient } = require('./prom');
 // ⚠️ Стеля limit — 20. limit=100 віддає ті самі 20 без жодної помилки, тож
 // «попросимо більше» тут не працює: пагінація обов'язкова скрізь.
 const CHAT_PAGE_LIMIT = 20;
+
+// Сховище файлів чату. Окремий домен, не my.prom.ua — перевірено на живих
+// вкладеннях: attachment_url завжди виду https://komora.prom.ua/file/<uid>.
+const KOMORA_BASE = process.env.PROM_FILE_BASE_URL || 'https://komora.prom.ua/file';
 
 // Типовий порядок у Prom — найстаріші першими. Для списку діалогів і для
 // стрічки це завжди не те, що треба, тож sort передаємо явно всюди.
@@ -132,9 +137,80 @@ async function sendChatMessage(roomIdent, body) {
   return data.message_id || null;
 }
 
+// ── Вкладення ──
+//
+// ⚠️ Форма звірена з живим API на 59 повідомленнях за три місяці:
+// attachments — це МАСИВ (буває 2+ файли в одному повідомленні), елемент має
+// attachment_uid / _name / _size / _type (IMAGE|FILE) / _mime_type / _url.
+// Прев'ю й розмірів у пікселях Prom не дає взагалі — лише сам файл.
+//
+// ⚠️ attachment_url (komora.prom.ua/file/<uid>) НЕ публічний: без Bearer —
+// 401. Тому назовні його не віддаємо — хай у адмінки навіть спокуси не
+// виникне завантажити картинку напряму: токен лишається тільки тут.
+function нормалізуватиВкладення(список) {
+  if (!Array.isArray(список) || список.length === 0) {
+    return [];
+  }
+
+  return список
+    .filter(a => a && a.attachment_uid)
+    .map(a => ({
+      uid: a.attachment_uid,
+      name: a.attachment_name || '',
+      size: Number(a.attachment_size) || 0,
+      // IMAGE малюємо картинкою, решту — чипом файлу. На випадок нового
+      // значення поводимось як із файлом: чип зіпсованого типу хоча б
+      // завантажиться, а зламана картинка — ні.
+      type: a.attachment_type === 'IMAGE' ? 'IMAGE' : 'FILE',
+      mimeType: a.attachment_mime_type || 'application/octet-stream',
+    }));
+}
+
+// Файл вкладення — потоком, без проміжного буфера.
+//
+// ⚠️ Окремий axios, а не promClient: файли лежать не на my.prom.ua, а на
+// komora.prom.ua, і baseURL клієнта тут тільки заважав би.
+//
+// ⚠️ validateStatus пропускає все до 500: 206 на Range — це успіх, 404 і 401
+// від komora мають дійти до контролера як є, а не впасти винятком, який
+// перетвориться на наш 500 і сховає справжню причину.
+//
+// ⚠️ uid підставляємо лише після перевірки на форму UUID (див. контролер):
+// без неї рядок на кшталт '../../orders' перетворив би нашу ручку на проксі
+// у довільні шляхи komora з нашим же токеном.
+async function fetchAttachment(uid, { range } = {}) {
+  const headers = { Authorization: `Bearer ${getToken()}` };
+
+  if (range) {
+    headers.Range = range;
+  }
+
+  return axios.get(`${KOMORA_BASE}/${encodeURIComponent(uid)}`, {
+    headers,
+    responseType: 'stream',
+    timeout: 30000,
+    validateStatus: код => код < 500,
+  });
+}
+
 // Короткий рядок для списку діалогів.
 function снапшот(повідомлення) {
   const текст = (повідомлення && повідомлення.body) || '';
+  const вкладення = нормалізуватиВкладення(повідомлення && повідомлення.attachments);
+
+  // ⚠️ У повідомлення з файлом body === null. Доти такий рядок у списку був
+  // просто порожній — діалог виглядав як мовчанка, хоча покупець щойно
+  // надіслав фото оплати.
+  if (вкладення.length > 0) {
+    const мітка =
+      вкладення.length > 1
+        ? `📎 Файли (${вкладення.length})`
+        : вкладення[0].type === 'IMAGE'
+        ? '📷 Фото'
+        : `📎 ${вкладення[0].name || 'Файл'}`;
+
+    return текст ? `${мітка} · ${текст.replace(/\s+/g, ' ').trim()}`.slice(0, 160) : мітка;
+  }
 
   if (!текст) {
     // type:'context' приходить із порожнім body — це службова плашка
@@ -180,7 +256,10 @@ function normalizeMessage(m) {
     contextItemType: m.context_item_type || null,
     contextItemId: m.context_item_id || null,
     contextItemImageUrl: m.context_item_image_url || null,
-    attachments: m.attachments || null,
+    // ⚠️ Без attachment_url: він усе одно нічого не дав би браузеру (401 без
+    // токена), а в адмінці лежав би як запрошення спробувати. Файл іде через
+    // нашу ручку /chat/attachment/:uid.
+    attachments: нормалізуватиВкладення(m.attachments),
     authorName: m.user_name || '',
     authorPhone: m.user_phone || '',
     buyerClientId: m.buyer_client_id || 0,
@@ -191,7 +270,9 @@ module.exports = {
   CHAT_PAGE_LIMIT,
   fetchChatRooms,
   fetchChatMessages,
+  fetchAttachment,
   sendChatMessage,
+  нормалізуватиВкладення,
   normalizeMessage,
   toChatDateTime,
   toIsoUtc,

@@ -126,6 +126,8 @@ router.post('/contacts/:id/activities', authAdm, ctrl.createContactActivity);
 router.get('/chat/rooms', authAdm, chatCtrl.getChatRooms);
 // Перед /chat/rooms/:roomIdent — щоб лічильник не читався як ident діалогу.
 router.get('/chat/unread-count', authAdm, chatCtrl.getChatUnreadCount);
+// Файл вкладення — через нас, бо komora віддає його лише з токеном Prom.
+router.get('/chat/attachment/:uid', authAdm, chatCtrl.getChatAttachment);
 router.get('/chat/rooms/:roomIdent/history', authAdm, chatCtrl.getChatHistory);
 router.post('/chat/rooms/:roomIdent/send', authAdm, chatCtrl.sendChatReply);
 
