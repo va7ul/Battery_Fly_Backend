@@ -231,7 +231,10 @@ const getChatAttachment = async (req, res) => {
   try {
     відповідь = await fetchAttachment(uid, { range: req.headers.range });
   } catch (error) {
-    throw HttpError(502, `Не вдалось отримати файл з Prom: ${error.message}`);
+    // ⚠️ code, а потім message: при обриві з'єднання axios кидає помилку з
+    // ПОРОЖНІМ message, і без коду менеджер отримував би «Не вдалось отримати
+    // файл з Prom: » — рядок, який не каже нічого ні йому, ні в лозі.
+    throw HttpError(502, `Не вдалось отримати файл з Prom: ${error.code || error.message || 'зв’язку немає'}`);
   }
 
   if (відповідь.status === 404) {
