@@ -6,7 +6,7 @@ const {
   fetchChatMessages,
   CHAT_PAGE_LIMIT,
 } = require('../helpers/promChat');
-const { оновитиКімнату } = require('../helpers/chatSync');
+const { оновитиКімнату, знайтиЗамовлення } = require('../helpers/chatSync');
 const { notifyPromChat } = require('../helpers/telegram');
 const { acquireLock, releaseLock } = require('../helpers/cronLock');
 
@@ -132,6 +132,66 @@ async function добратиДіалоги(підсумок) {
   }
 }
 
+// Дозаповнення безіменних діалогів.
+//
+// ⚠️ Навіщо окремо від оновитиКімнату. Ім'я підтягується з замовлення, коли
+// діалог ТОРКАЄТЬСЯ проходу — тобто коли в ньому щось написали. Діалог, де
+// останнє слово сказане тиждень тому, у вікно не потрапляє ніколи, і таким
+// у картці замовлення світився б «Покупець 380250632» довічно.
+//
+// ⚠️ Жодного запиту в Prom: усе рахується по нашій базі. Тому й ліміт
+// великий — це просто кілька пошуків замовлення за проход.
+const БЕЗІМЕННИХ_ЗА_ПРОХІД = 25;
+
+async function доповнитиІмена(підсумок) {
+  const безімені = await ChatRoom.find({
+    $or: [{ buyerName: '' }, { buyerName: null }],
+  })
+    .sort({ lastMessageAt: -1 })
+    .limit(БЕЗІМЕННИХ_ЗА_ПРОХІД);
+
+  for (const кімната of безімені) {
+    try {
+      const замовлення = await знайтиЗамовлення({
+        contextItemType: кімната.contextItemType,
+        contextItemId: кімната.contextItemId,
+        buyerClientId: кімната.buyerClientId,
+        buyerPhone: кімната.buyerPhone,
+      });
+
+      if (!замовлення) {
+        continue;
+      }
+
+      const імʼя = [замовлення.lastName, замовлення.firstName]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+
+      if (!імʼя) {
+        continue;
+      }
+
+      кімната.buyerName = імʼя;
+
+      if (!кімната.buyerPhone && замовлення.tel) {
+        кімната.buyerPhone = замовлення.tel;
+      }
+
+      if (!кімната.orderRef) {
+        кімната.orderRef = замовлення._id;
+        кімната.orderNumber = замовлення.numberOfOrder;
+      }
+
+      await кімната.save();
+      підсумок.іменДодано += 1;
+    } catch (error) {
+      підсумок.помилок += 1;
+      console.error(`[prom-chat] ім'я для ${кімната.roomIdent} не підтягнулось:`, error.message);
+    }
+  }
+}
+
 async function runPromChatSync() {
   const взято = await acquireLock(ЗАМОК);
 
@@ -147,6 +207,7 @@ async function runPromChatSync() {
     діалогівОновлено: 0,
     діалогівЗаведено: 0,
     новихВхідних: 0,
+    іменДодано: 0,
     помилок: 0,
   };
 
@@ -202,6 +263,14 @@ async function runPromChatSync() {
       }
     }
 
+    // Імена для діалогів, які у вікно не потрапили: лише наша база.
+    try {
+      await доповнитиІмена(підсумок);
+    } catch (error) {
+      підсумок.помилок += 1;
+      console.error('[prom-chat] дозаповнення імен перервано:', error.message);
+    }
+
     // ⚠️ Добір — після стрічки й у власному try: він довгий і не критичний,
     // а свіжі повідомлення мають потрапити в дзеркало навіть тоді, коли
     // Prom не віддав список кімнат.
@@ -246,7 +315,8 @@ async function runPromChatSync() {
     const рядок =
       `сторінок ${підсумок.сторінок}, повідомлень ${підсумок.повідомлень}, ` +
       `діалогів оновлено ${підсумок.діалогівОновлено}, заведено ${підсумок.діалогівЗаведено}, ` +
-      `нових вхідних ${підсумок.новихВхідних}, помилок ${підсумок.помилок}`;
+      `нових вхідних ${підсумок.новихВхідних}, імен ${підсумок.іменДодано}, ` +
+      `помилок ${підсумок.помилок}`;
 
     console.info(`[prom-chat] ${рядок}`);
     await releaseLock(ЗАМОК, рядок);

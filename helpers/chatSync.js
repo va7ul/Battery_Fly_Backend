@@ -26,7 +26,7 @@ async function знайтиЗамовлення({ contextItemType, contextItemId
     const заНомером = await Order.findOne({
       numberOfOrder: String(contextItemId),
       source: PROM_SOURCE,
-    }).select('_id numberOfOrder');
+    }).select('_id numberOfOrder firstName lastName tel');
 
     if (заНомером) {
       return заНомером;
@@ -39,7 +39,7 @@ async function знайтиЗамовлення({ contextItemType, contextItemId
       'promRaw.client_id': buyerClientId,
     })
       .sort({ createdAt: -1 })
-      .select('_id numberOfOrder');
+      .select('_id numberOfOrder firstName lastName tel');
 
     if (заКлієнтом) {
       return заКлієнтом;
@@ -52,7 +52,7 @@ async function знайтиЗамовлення({ contextItemType, contextItemId
       tel: buyerPhone,
     })
       .sort({ createdAt: -1 })
-      .select('_id numberOfOrder');
+      .select('_id numberOfOrder firstName lastName tel');
 
     if (заТелефоном) {
       return заТелефоном;
@@ -151,7 +151,13 @@ async function оновитиКімнату(roomIdent, повідомлення,
   // Прив'язка шукається, лише поки її немає: знайдене замовлення не
   // перезаписуємо щопроходу — зайві запити й ризик перекинути діалог на
   // свіжіше замовлення того ж покупця.
-  if (!doc.orderRef) {
+  //
+  // ⚠️ Другий привід зазирнути в замовлення — ІМ'Я. Воно збирається з
+  // повідомлень ПОКУПЦЯ, а в діалозі, де говорили тільки ми (надіслали
+  // реквізити, а він ще не відповів), таких повідомлень немає зовсім — і в
+  // картці світився «Покупець 380250632» поруч із замовленням, де ім'я
+  // написано великими літерами. Замовлення знає і ім'я, і телефон.
+  if (!doc.orderRef || !doc.buyerName) {
     const замовлення = await знайтиЗамовлення({
       contextItemType: doc.contextItemType,
       contextItemId: doc.contextItemId,
@@ -160,9 +166,35 @@ async function оновитиКімнату(roomIdent, повідомлення,
     });
 
     if (замовлення) {
-      doc.orderRef = замовлення._id;
-      doc.orderNumber = замовлення.numberOfOrder;
-      await doc.save();
+      let змінено = false;
+
+      if (!doc.orderRef) {
+        doc.orderRef = замовлення._id;
+        doc.orderNumber = замовлення.numberOfOrder;
+        змінено = true;
+      }
+
+      // ⚠️ Лише якщо свого імені немає: те, яким покупець підписався в чаті,
+      // точніше за те, що він надиктував при замовленні, і затирати його
+      // даними з картки не можна.
+      const зЗамовлення = [замовлення.lastName, замовлення.firstName]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+
+      if (!doc.buyerName && зЗамовлення) {
+        doc.buyerName = зЗамовлення;
+        змінено = true;
+      }
+
+      if (!doc.buyerPhone && замовлення.tel) {
+        doc.buyerPhone = замовлення.tel;
+        змінено = true;
+      }
+
+      if (змінено) {
+        await doc.save();
+      }
     }
   }
 
