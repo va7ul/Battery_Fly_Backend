@@ -54,6 +54,10 @@ function toPlainSettings(settings) {
     messageTemplates: templatesToObject(settings),
     // Розгортаємо явно, а не віддаємо піддокумент як є: у JSON з Mongoose
     // приїхали б ще _id і зайві методи, і адмінка слала б їх назад у PUT.
+    // Перемикач сповіщень чату. Через !== false, а не як є: у документа,
+    // створеного до появи поля, його немає, і адмінка мусить побачити
+    // «увімкнено», а не порожнечу, у якій перемикач виглядає вимкненим.
+    chatTelegramEnabled: settings.chatTelegramEnabled !== false,
     npSender: {
       counterpartyRef: settings.npSender?.counterpartyRef || '',
       counterpartyName: settings.npSender?.counterpartyName || '',
