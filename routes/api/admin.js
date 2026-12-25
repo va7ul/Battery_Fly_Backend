@@ -1,5 +1,11 @@
 const express = require('express');
-const { validateBody, authAdm, upload, uploadProductImages } = require('../../middlewares');
+const {
+  validateBody,
+  authAdm,
+  upload,
+  uploadProductImages,
+  приймитиФайлЧату,
+} = require('../../middlewares');
 const { schemas } = require('../../models/admin');
 const ctrl = require('../../controllers/admin');
 const promCtrl = require('../../controllers/prom');
@@ -130,6 +136,13 @@ router.get('/chat/unread-count', authAdm, chatCtrl.getChatUnreadCount);
 router.get('/chat/attachment/:uid', authAdm, chatCtrl.getChatAttachment);
 router.get('/chat/rooms/:roomIdent/history', authAdm, chatCtrl.getChatHistory);
 router.post('/chat/rooms/:roomIdent/send', authAdm, chatCtrl.sendChatReply);
+// Файл покупцю: приймаємо в пам'ять і одразу пересилаємо в Prom.
+router.post(
+  '/chat/rooms/:roomIdent/send-file',
+  authAdm,
+  приймитиФайлЧату,
+  chatCtrl.sendChatFileReply
+);
 
 
 
