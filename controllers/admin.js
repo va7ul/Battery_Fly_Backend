@@ -59,6 +59,7 @@ const {
   allParcelsDelivered,
   deliveredCount,
 } = require('../helpers/parcels');
+const { позначитиВідправленим } = require('../helpers/shipping');
 const {
   addActivity,
   addJournalEntry,
@@ -2600,8 +2601,21 @@ const createOrderParcel = async (req, res) => {
       (посилка.method === 'manual' ? ' (введена вручну)' : '')
   );
 
+  // ⚠️ Статус рухаємо ПІСЛЯ запису про ТТН, щоб у журналі спершу стояла
+  // причина, а вже під нею наслідок. Правило живе в helpers/shipping.js —
+  // те саме, яким користуються крон і разовий скрипт.
+  //
+  // ⚠️ Віддаємо статус у відповіді. Адмінка не перечитує замовлення після
+  // створення посилки, і без цього менеджер бачив би в шапці старий статус,
+  // поки не оновить сторінку, — тобто вирішив би, що автоперехід не працює.
+  await позначитиВідправленим(order);
+
   res.status(201).json({
-    result: { parcel: створена, fulfillment: getFulfillment(order) },
+    result: {
+      parcel: створена,
+      fulfillment: getFulfillment(order),
+      status: order.status,
+    },
   });
 };
 
