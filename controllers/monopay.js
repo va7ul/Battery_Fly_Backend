@@ -10,6 +10,7 @@ const { Order } = require('../models/order');
 const { attachContactToOrder } = require('../helpers/contacts');
 const { перевіритиНаявність, поясненняНестачі } = require('../helpers/stock');
 const { logOrderCreated } = require('../helpers/activities');
+const { скасуватиЗаВідмовоюБанку } = require('../helpers/paymentRefusal');
 const { NumberOfOrders } = require('../models/numberOfOrders');
 
 function logMonopayError(context, error) {
@@ -127,12 +128,20 @@ const monopayCallback = async (req, res) => {
 
     const order = await Order.findOneAndUpdate(
         { monopayOrderId: order_id },
-        { monopayState: state, monopaySubState: order_sub_state }
+        { monopayState: state, monopaySubState: order_sub_state },
+        // ⚠️ new: true — інакше далі ми б вирішували долю замовлення за
+        // станом ДО оновлення, тобто за позаминулою відповіддю банку.
+        { new: true }
     );
 
     if (!order) {
         console.log(`monopay callback: order with monopayOrderId=${order_id} not found`);
     }
+
+    // Банк відмовив остаточно — замовлення скасовується само. Повторювані
+    // відмови («клієнт не встиг», «клієнт відхилив») сюди не входять: там
+    // менеджер ще може надіслати запит повторно.
+    await скасуватиЗаВідмовоюБанку(order);
 
     res.status(200).json({ message: 'ok' });
 };
@@ -163,6 +172,11 @@ const getMonopayState = async (req, res) => {
     order.monopayState = state;
     order.monopaySubState = order_sub_state;
     await order.save();
+
+    // Якщо банк відмовив остаточно, кнопка «Оновити статус» одночасно й
+    // закриває замовлення: вебхук міг не дійти, і доти воно висіло б у
+    // роботі.
+    await скасуватиЗаВідмовоюБанку(order);
 
     res.status(200).json({
         state: order.monopayState,
@@ -203,11 +217,13 @@ const rejectMonopayOrder = async (req, res) => {
     }
 
     const { state, order_sub_state } = monobankResponse.data;
-    await Order.findOneAndUpdate(
+    const оновлене = await Order.findOneAndUpdate(
         { numberOfOrder: req.params.id },
         { monopayState: state, monopaySubState: order_sub_state },
         { new: true }
     );
+
+    await скасуватиЗаВідмовоюБанку(оновлене);
 
     res.status(200).json({ result: monobankResponse.data });
 };
@@ -303,6 +319,8 @@ async function checkAndSyncMonopayState(order, context) {
     order.monopayState = state;
     order.monopaySubState = order_sub_state;
     await order.save();
+
+    await скасуватиЗаВідмовоюБанку(order);
 
     return { state, order_sub_state };
 }
