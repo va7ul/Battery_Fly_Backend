@@ -1,6 +1,6 @@
 const axios = require('axios');
 const { Blob } = require('node:buffer');
-const { promClient } = require('./prom');
+const { promClient, promGet } = require('./prom');
 
 // ⚠️ FormData беремо з globalThis, а не імпортом: у Node 18 (саме він на
 // Render) це глобал із undici, окремого модуля для нього немає. Запис через
@@ -141,6 +141,32 @@ async function sendChatMessage(roomIdent, body) {
   const data = await chatPost('/chat/send_message', { room_ident: roomIdent, body });
 
   return data.message_id || null;
+}
+
+// ── Картка товару, про який питає покупець ──
+//
+// ⚠️ У повідомленні Prom дає ЛИШЕ номер товару й мініатюру 100×100 —
+// ні назви, ні ціни. Тому про назву питаємо окремо, `/products/{id}`
+// (≈400 мс на запит, перевірено на живому API).
+async function fetchPromProduct(productId) {
+  const data = await promGet(`/products/${productId}`);
+  const товар = data?.product;
+
+  if (!товар) {
+    return null;
+  }
+
+  return {
+    productId: Number(товар.id),
+    name: товар.name || '',
+    price: Number(товар.price) || 0,
+    currency: товар.currency || 'UAH',
+    sku: товар.sku || '',
+    // ⚠️ Беремо картинку з товару (200×200), а не з повідомлення (100×100):
+    // у бульбашці вона стоїть поруч із назвою, і сотка там мила.
+    imageUrl: товар.main_image || '',
+    presence: товар.presence || '',
+  };
 }
 
 // ── Вкладення ──
@@ -335,6 +361,7 @@ function normalizeMessage(m) {
 module.exports = {
   CHAT_PAGE_LIMIT,
   fetchChatRooms,
+  fetchPromProduct,
   fetchChatMessages,
   fetchAttachment,
   sendChatMessage,

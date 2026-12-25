@@ -10,6 +10,7 @@
 // розійтись із тим, що бачить покупець.
 const { ChatRoom } = require('../models/chatRoom');
 const { SentChatFile } = require('../models/sentChatFile');
+const { PromProduct } = require('../models/promProduct');
 const {
   fetchChatMessages,
   fetchAttachment,
@@ -18,6 +19,7 @@ const {
   normalizeMessage,
   снапшот,
   CHAT_PAGE_LIMIT,
+  fetchPromProduct,
 } = require('../helpers/promChat');
 const { єНепрочитане } = require('../helpers/chatSync');
 const { ctrlWrapper } = require('../helpers');
@@ -131,6 +133,97 @@ async function підписатиНашіФайли(повідомлення) {
   return повідомлення;
 }
 
+// Скільки живе картка товару в кеші. Доба: ціна в чаті потрібна, щоб
+// менеджер упізнав товар, а не щоб виставити рахунок.
+const СВІЖІСТЬ_ТОВАРУ = 24 * 60 * 60 * 1000;
+
+// ⚠️ Скільки історія згодна чекати на картки товарів. Власний таймаут Prom —
+// 20 секунд, і стільки менеджер дивився б у порожню розмову через те, що
+// чужий каталог забарився. Через три секунди віддаємо історію як є: сам
+// запит лишається працювати й наповнює кеш, тож наступне відкриття вже
+// покаже картку.
+const ЧЕКАТИ_НА_ТОВАРИ = 3000;
+
+// Підставляємо назву й ціну товарів, про які питає покупець.
+//
+// ⚠️ Жодна помилка тут не має ламати історію: якщо Prom не відповів, розмова
+// однаково мусить відкритись — просто з номером товару замість картки, як
+// було раніше.
+async function підписатиТовари(повідомлення) {
+  const потрібні = [
+    ...new Set(
+      повідомлення
+        .filter(m => m.contextItemType === 'product' && m.contextItemId)
+        .map(m => Number(m.contextItemId))
+    ),
+  ];
+
+  if (потрібні.length === 0) {
+    return повідомлення;
+  }
+
+  const збережені = await PromProduct.find({ productId: { $in: потрібні } });
+  const заId = new Map(збережені.map(т => [т.productId, т]));
+  const межа = Date.now() - СВІЖІСТЬ_ТОВАРУ;
+
+  const застарілі = потрібні.filter(id => {
+    const запис = заId.get(id);
+
+    return !запис || new Date(запис.refreshedAt).getTime() < межа;
+  });
+
+  // Запитуємо всі бракуючі разом: у одній розмові їх одиниці, а послідовні
+  // походи по 400 мс складалися б у помітну паузу перед показом історії.
+  const походи = застарілі.map(async id => {
+    try {
+      const свіжий = await fetchPromProduct(id);
+
+      if (!свіжий) {
+        return;
+      }
+
+      await PromProduct.updateOne(
+        { productId: id },
+        { $set: { ...свіжий, refreshedAt: new Date() } },
+        { upsert: true }
+      );
+      заId.set(id, свіжий);
+    } catch (error) {
+      console.error(`[ЧАТ] товар ${id} не прочитався: ${error.message}`);
+    }
+  });
+
+  await Promise.race([
+    Promise.all(походи),
+    new Promise(resolve => {
+      setTimeout(resolve, ЧЕКАТИ_НА_ТОВАРИ).unref?.();
+    }),
+  ]);
+
+  повідомлення.forEach(m => {
+    if (m.contextItemType !== 'product') {
+      return;
+    }
+
+    const товар = заId.get(Number(m.contextItemId));
+
+    if (!товар || !товар.name) {
+      return;
+    }
+
+    m.product = {
+      id: Number(m.contextItemId),
+      name: товар.name,
+      price: товар.price,
+      currency: товар.currency,
+      sku: товар.sku,
+      imageUrl: товар.imageUrl,
+    };
+  });
+
+  return повідомлення;
+}
+
 // ── Історія одного діалогу ──
 //
 // ⚠️ Відкриття діалогу знімає непрочитане. Саме тут, а не окремою ручкою:
@@ -167,7 +260,9 @@ const getChatHistory = async (req, res) => {
       // Віддаємо в хронологічному порядку: стрічка в адмінці малюється
       // згори вниз, і перевертати її на фронті означало б тримати це
       // правило у двох місцях.
-      messages: await підписатиНашіФайли(messages.map(normalizeMessage).reverse()),
+      messages: await підписатиТовари(
+        await підписатиНашіФайли(messages.map(normalizeMessage).reverse())
+      ),
       hasMore: messages.length >= (Number(limit) || CHAT_PAGE_LIMIT),
     },
   });
