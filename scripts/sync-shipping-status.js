@@ -29,6 +29,10 @@
  * ЗАПУСК (з кореня бека, DB_HOST у .env вказує на потрібну базу):
  *   node scripts/sync-shipping-status.js --dry-run
  *   node scripts/sync-shipping-status.js
+ *
+ * Одне замовлення — щоб подивитись або полагодити його прицільно:
+ *   node scripts/sync-shipping-status.js --order 100266 --dry-run
+ *   node scripts/sync-shipping-status.js --order 100266
  */
 
 require('dotenv').config();
@@ -41,14 +45,39 @@ const { оплатаПідтверджена, звестиСтатусЗДост
 
 const сухий = process.argv.includes('--dry-run');
 
+// Номер одного замовлення, якщо його назвали через --order.
+//
+// ⚠️ Прицільний режим показує замовлення НАВІТЬ тоді, коли міняти в ньому
+// нічого: про «нічого не знайдено» неможливо зрозуміти, чи замовлення вже
+// в порядку, чи воно просто не підпало під вибірку.
+const адресно = (() => {
+  const місце = process.argv.indexOf('--order');
+
+  return місце === -1 ? null : String(process.argv[місце + 1] || '').trim();
+})();
+
 // Що сталося б із замовленням — тими самими правилами, що й у хелпері, але
 // без запису. Потрібне лише для сухого прогону й для пояснень у лозі.
+//
+// ⚠️ Сторожі тут мусять бути ПОВНІ, хоч у загальному прогоні вибірка з бази
+// вже відсіяла закриті й беззмістовні випадки. Прицільний режим (--order)
+// бере замовлення просто за номером, тож без цих перевірок він обіцяв би
+// «Відправлено» замовленню без жодної посилки й пропонував би «закрити» вже
+// закрите.
 function щоБуде(order) {
+  if (order.status === ORDER_STATUS.DELIVERED || order.status === ORDER_STATUS.CANCELLED) {
+    return { статус: null, причина: `вже ${order.status.toLowerCase()} — рухати нічого` };
+  }
+
   if (allParcelsDelivered(order)) {
     return {
       статус: ORDER_STATUS.DELIVERED,
       причина: `Пошта вручила всі посилки (${deliveredCount(order)})`,
     };
+  }
+
+  if (!(order.parcels || []).some(parcel => parcel && parcel.ttn)) {
+    return { статус: null, причина: 'посилок із номером немає — рухати нічого' };
   }
 
   if (order.status === ORDER_STATUS.SHIPPED) {
@@ -81,12 +110,40 @@ async function main() {
   // ⚠️ $elemMatch, а не 'parcels.ttn': { $nin: [...] } — друга форма затягує
   // ще й замовлення з порожнім масивом посилок (шлях до неіснуючого поля під
   // $nin вважається збігом). Та сама пастка описана в jobs/npTrackingJob.
-  const кандидати = await Order.find({
-    status: { $nin: [ORDER_STATUS.CANCELLED, ORDER_STATUS.DELIVERED] },
-    parcels: { $elemMatch: { ttn: { $nin: [null, ''] } } },
-  });
+  const кандидати = адресно
+    ? await Order.find({ numberOfOrder: адресно })
+    : await Order.find({
+        status: { $nin: [ORDER_STATUS.CANCELLED, ORDER_STATUS.DELIVERED] },
+        parcels: { $elemMatch: { ttn: { $nin: [null, ''] } } },
+      });
 
-  console.log(`відкритих замовлень із посилками: ${кандидати.length}`);
+  if (адресно) {
+    const знайдене = кандидати[0];
+
+    if (!знайдене) {
+      console.log(`замовлення №${адресно} у базі немає`);
+      await mongoose.disconnect();
+
+      return;
+    }
+
+    console.log(`№${адресно}: ${знайдене.status} · ${знайдене.payment}`);
+    (знайдене.parcels || []).forEach((parcel, i) => {
+      console.log(
+        `  посилка ${i + 1}: ТТН ${parcel.ttn || '—'} · ` +
+          `код Пошти ${parcel.npStatusCode || '—'} ` +
+          `(${parcel.npStatusText || 'статусу ще не було'})`
+      );
+    });
+
+    if ((знайдене.parcels || []).length === 0) {
+      console.log('  посилок немає — рухати нічого');
+    }
+
+    console.log('');
+  } else {
+    console.log(`відкритих замовлень із посилками: ${кандидати.length}`);
+  }
 
   const зміни = кандидати
     .map(замовлення => ({ замовлення, намір: щоБуде(замовлення) }))
