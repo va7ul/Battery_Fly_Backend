@@ -21,6 +21,7 @@ const { Order } = require('../models/order');
 const { attachContactToOrder } = require('../helpers/contacts');
 const { перевіритиНаявність, поясненняНестачі } = require('../helpers/stock');
 const { logOrderCreated } = require('../helpers/activities');
+const { скасуватиЗаВідмовоюБанку } = require('../helpers/paymentRefusal');
 const { NumberOfOrders } = require('../models/numberOfOrders');
 const { PromoCode } = require('../models/promoCode');
 const { User } = require('../models/user');
@@ -266,9 +267,16 @@ const acquiringWebhook = async (req, res) => {
 
     applyStatusToOrder(order, { status, modifiedDate, failureReason, errCode });
 
-    // Робочий status замовлення свідомо не чіпаємо — ним керує менеджер
-    // через адмінку (PUT /api/adm/put-order/:id).
     await order.save();
+
+    // Робочим статусом керує менеджер — крім одного випадку: банк відмовив
+    // ОСТАТОЧНО (рахунок протермінований або оплату повернено). Платити вже
+    // нічим, і замовлення лише висіло б у «в роботі» на дашборді — саме так
+    // №216 показувалось як нове.
+    //
+    // ⚠️ Звичайний `failure` сюди не потрапляє: рахунок живий, клієнт часто
+    // платить із другої спроби (див. helpers/paymentRefusal).
+    await скасуватиЗаВідмовоюБанку(order);
 
     res.status(200).json({ message: 'ok' });
 };
