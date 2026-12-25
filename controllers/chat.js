@@ -9,10 +9,12 @@
 // за нашим замовленням. Історію ж навпаки — завжди беремо з Prom, щоб не
 // розійтись із тим, що бачить покупець.
 const { ChatRoom } = require('../models/chatRoom');
+const { SentChatFile } = require('../models/sentChatFile');
 const {
   fetchChatMessages,
   fetchAttachment,
   sendChatMessage,
+  sendChatFile,
   normalizeMessage,
   снапшот,
   CHAT_PAGE_LIMIT,
@@ -91,6 +93,44 @@ const getChatRooms = async (req, res) => {
   });
 };
 
+// Назва, розмір і тип НАШИХ надісланих файлів — із власного дзеркала.
+//
+// ⚠️ Без цього кроку файл, який відправив менеджер, виглядав би в стрічці
+// безіменним прямокутником: Prom у такому записі не віддає ні імені, ні
+// розміру, ні mime (перевірено живою пробою — у сховищі файл завжди «file»).
+//
+// ⚠️ Міс дзеркала — нормальна ситуація (файл надіслали з вебінтерфейсу Prom
+// або до появи цієї колекції). Тоді лишаємо тип порожнім: адмінка визначить
+// його за content-type, коли завантажить сам файл.
+async function підписатиНашіФайли(повідомлення) {
+  const наші = повідомлення.filter(m => m.contextItemType === 'file' && m.attachments.length > 0);
+
+  if (наші.length === 0) {
+    return повідомлення;
+  }
+
+  const записи = await SentChatFile.find({ messageId: { $in: наші.map(m => m.id) } });
+  const заId = new Map(записи.map(з => [Number(з.messageId), з]));
+
+  наші.forEach(m => {
+    const запис = заId.get(Number(m.id));
+
+    if (!запис) {
+      return;
+    }
+
+    m.attachments[0] = {
+      ...m.attachments[0],
+      name: запис.fileName || '',
+      size: запис.fileSize || 0,
+      type: String(запис.mimeType || '').startsWith('image/') ? 'IMAGE' : 'FILE',
+      mimeType: запис.mimeType || '',
+    };
+  });
+
+  return повідомлення;
+}
+
 // ── Історія одного діалогу ──
 //
 // ⚠️ Відкриття діалогу знімає непрочитане. Саме тут, а не окремою ручкою:
@@ -127,7 +167,7 @@ const getChatHistory = async (req, res) => {
       // Віддаємо в хронологічному порядку: стрічка в адмінці малюється
       // згори вниз, і перевертати її на фронті означало б тримати це
       // правило у двох місцях.
-      messages: messages.map(normalizeMessage).reverse(),
+      messages: await підписатиНашіФайли(messages.map(normalizeMessage).reverse()),
       hasMore: messages.length >= (Number(limit) || CHAT_PAGE_LIMIT),
     },
   });
@@ -180,6 +220,99 @@ const sendChatReply = async (req, res) => {
 
   res.status(200).json({ result: { messageId, room: toRoomPayload(room) } });
 };
+
+// ── Надсилання файлу покупцю ──
+//
+// ⚠️ Назву файлу Prom не збереже: у сховищі вона завжди «file», і передати її
+// нічим (поля name/filename він відхиляє). Тому пишемо власний запис
+// SentChatFile — інакше менеджер після перезавантаження бачив би в стрічці
+// безіменний прямокутник і не знав би, що саме відправив.
+const sendChatFileReply = async (req, res) => {
+  const { roomIdent } = req.params;
+  const файл = req.file;
+
+  if (!файл || !файл.buffer || файл.buffer.length === 0) {
+    throw HttpError(400, 'Файл не надійшов');
+  }
+
+  const room = await ChatRoom.findOne({ roomIdent });
+
+  if (!room) {
+    throw HttpError(404, 'Діалог не знайдено');
+  }
+
+  const імя = безпечнеІмя(файл.originalname);
+
+  let messageId;
+
+  try {
+    messageId = await sendChatFile(roomIdent, {
+      buffer: файл.buffer,
+      fileName: імя,
+      mimeType: файл.mimetype,
+    });
+  } catch (error) {
+    // ⚠️ Текст Prom — англійський і технічний («file: Unsupported file.»).
+    // Менеджеру він нічого не пояснює, тож у відповідь іде зрозуміла фраза,
+    // а оригінал лишається в лозі: без нього ми не з'ясуємо, що саме Prom
+    // не влаштувало.
+    console.error(`[ЧАТ] Prom не прийняв файл «${імя}» у ${roomIdent}: ${error.message}`);
+
+    throw HttpError(502, 'Prom не прийняв файл. Спробуйте ще раз або надішліть його іншим форматом');
+  }
+
+  const зображення = String(файл.mimetype || '').startsWith('image/');
+
+  if (messageId) {
+    await SentChatFile.updateOne(
+      { messageId },
+      {
+        $set: {
+          messageId,
+          roomIdent,
+          fileName: імя,
+          fileSize: файл.size || файл.buffer.length,
+          mimeType: файл.mimetype || '',
+        },
+      },
+      { upsert: true }
+    );
+
+    // Дзеркало піднімаємо одразу, не чекаючи крона: інакше три хвилини список
+    // показував би старе, а щойно надіслане виглядало б як таке, що не пішло.
+    room.lastMessageId = Math.max(Number(room.lastMessageId) || 0, Number(messageId));
+    room.lastMessageAt = new Date();
+    room.lastMessageSnippet = зображення ? '📷 Фото' : `📎 ${імя}`;
+    room.lastMessageIsSender = true;
+    room.lastReadMessageId = Math.max(
+      Number(room.lastReadMessageId) || 0,
+      Number(room.lastIncomingMessageId) || 0
+    );
+    await room.save();
+  }
+
+  res.status(200).json({
+    result: {
+      messageId,
+      room: toRoomPayload(room),
+      file: {
+        name: імя,
+        size: файл.size || файл.buffer.length,
+        mimeType: файл.mimetype || '',
+        type: зображення ? 'IMAGE' : 'FILE',
+      },
+    },
+  });
+};
+
+// Ім'я файлу з форми — чуже й недовірене. Лишаємо саме ім'я без шляху й без
+// керівних символів: воно потрапляє і в базу, і в заголовок віддачі.
+function безпечнеІмя(сире) {
+  const безШляху = String(сире || 'file').split(/[\\/]/).pop();
+
+  // eslint-disable-next-line no-control-regex
+  return безШляху.replace(/[\u0000-\u001f\u007f"]/g, '').slice(0, 200) || 'file';
+}
 
 // ── Файл вкладення ──
 //
@@ -289,5 +422,6 @@ module.exports = {
   getChatHistory: ctrlWrapper(getChatHistory),
   getChatAttachment: ctrlWrapper(getChatAttachment),
   sendChatReply: ctrlWrapper(sendChatReply),
+  sendChatFileReply: ctrlWrapper(sendChatFileReply),
   getChatUnreadCount: ctrlWrapper(getChatUnreadCount),
 };

@@ -1,5 +1,11 @@
 const axios = require('axios');
+const { Blob } = require('node:buffer');
 const { promClient } = require('./prom');
+
+// ⚠️ FormData беремо з globalThis, а не імпортом: у Node 18 (саме він на
+// Render) це глобал із undici, окремого модуля для нього немає. Запис через
+// globalThis ще й проходить eslint, який про глобали Node 18 не знає.
+const ФормаДаних = globalThis.FormData;
 
 // Чат Prom: читання діалогів, історії й надсилання відповіді.
 //
@@ -166,6 +172,40 @@ function нормалізуватиВкладення(список) {
     }));
 }
 
+// Надсилання файлу покупцю.
+//
+// ⚠️ У тілі РІВНО два поля: room_ident і file. Перевірено живою пробою —
+// будь-яке зайве поле Prom валить ще до надсилання:
+//   {"status":"error","message":{"name":["Unknown field."]}}
+// Так само він відхиляє filename, тож назву файлу передати нічим: у сховищі
+// вона завжди «file». Наше ім'я зберігаємо у себе (models/sentChatFile.js).
+//
+// ⚠️ Успіх — це status:'ok' у тілі, а не HTTP 200: контракт помилок чату той
+// самий, що й у send_message.
+async function sendChatFile(roomIdent, { buffer, fileName, mimeType }) {
+  const форма = new ФормаДаних();
+
+  форма.append('room_ident', roomIdent);
+  форма.append(
+    'file',
+    new Blob([buffer], { type: mimeType || 'application/octet-stream' }),
+    fileName || 'file'
+  );
+
+  const { data } = await promClient.post('/chat/send_file', форма, {
+    headers: {
+      Authorization: `Bearer ${getToken()}`,
+      Accept: 'application/json',
+    },
+    // Файл на 5 МБ ішов дві секунди; беремо запас на поганий зв'язок Render.
+    timeout: 120000,
+    maxBodyLength: Infinity,
+    maxContentLength: Infinity,
+  });
+
+  return перевірити(data).message_id || null;
+}
+
 // Файл вкладення — потоком, без проміжного буфера.
 //
 // ⚠️ Окремий axios, а не promClient: файли лежать не на my.prom.ua, а на
@@ -213,13 +253,18 @@ function снапшот(повідомлення) {
   }
 
   if (!текст) {
+    const контекст = повідомлення && повідомлення.context_item_type;
+
+    // ⚠️ 'file' — це НАШ файл, надісланий через API, а не плашка товару.
+    // Prom кладе такі в той самий type:'context', і доти список діалогів
+    // писав на власне надіслане фото «Товар».
+    if (контекст === 'file') {
+      return '📎 Файл';
+    }
+
     // type:'context' приходить із порожнім body — це службова плашка
     // «замовлення/товар», а не мовчання покупця.
-    return повідомлення && повідомлення.context_item_type === 'order'
-      ? 'Замовлення'
-      : повідомлення && повідомлення.context_item_type
-      ? 'Товар'
-      : '';
+    return контекст === 'order' ? 'Замовлення' : контекст ? 'Товар' : '';
   }
 
   const рядок = текст.replace(/\s+/g, ' ').trim();
@@ -243,7 +288,24 @@ function toIsoUtc(значення) {
   return /[zZ]|[+-]\d{2}:?\d{2}$/.test(рядок) ? new Date(рядок) : new Date(`${рядок}Z`);
 }
 
+// uid файла з посилання komora.prom.ua/file/<uid>.
+function uidЗПосилання(url) {
+  const знайдене = /\/file\/([0-9a-f-]{36})/i.exec(String(url || ''));
+
+  return знайдене ? знайдене[1] : '';
+}
+
 function normalizeMessage(m) {
+  // ⚠️ Наш надісланий файл Prom віддає зовсім іншою формою, ніж файл
+  // покупця: type:'context', context_item_type:'file', посилання в
+  // context_item_image_url, а attachments порожнє. Зводимо до одного вигляду
+  // ще тут — щоб адмінка знала про цю дивину Prom рівно нічого.
+  //
+  // ⚠️ Імені, розміру й типу в такому записі немає взагалі: Prom їх не
+  // зберігає. Вони підставляться з дзеркала SentChatFile уже в контролері,
+  // який має доступ до бази.
+  const нашФайл = m.context_item_type === 'file' ? uidЗПосилання(m.context_item_image_url) : '';
+
   return {
     id: m.id,
     roomIdent: m.room_ident,
@@ -255,11 +317,15 @@ function normalizeMessage(m) {
     editedAt: toIsoUtc(m.date_edited),
     contextItemType: m.context_item_type || null,
     contextItemId: m.context_item_id || null,
-    contextItemImageUrl: m.context_item_image_url || null,
+    // Для наших файлів посилання назовні не віддаємо зовсім: воно веде в
+    // komora, куди браузер без токена все одно не потрапить.
+    contextItemImageUrl: нашФайл ? null : m.context_item_image_url || null,
     // ⚠️ Без attachment_url: він усе одно нічого не дав би браузеру (401 без
     // токена), а в адмінці лежав би як запрошення спробувати. Файл іде через
     // нашу ручку /chat/attachment/:uid.
-    attachments: нормалізуватиВкладення(m.attachments),
+    attachments: нашФайл
+      ? [{ uid: нашФайл, name: '', size: 0, type: 'FILE', mimeType: '' }]
+      : нормалізуватиВкладення(m.attachments),
     authorName: m.user_name || '',
     authorPhone: m.user_phone || '',
     buyerClientId: m.buyer_client_id || 0,
@@ -272,6 +338,7 @@ module.exports = {
   fetchChatMessages,
   fetchAttachment,
   sendChatMessage,
+  sendChatFile,
   нормалізуватиВкладення,
   normalizeMessage,
   toChatDateTime,

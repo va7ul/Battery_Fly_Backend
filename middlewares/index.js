@@ -3,6 +3,7 @@ const isValidId = require('./isValidId');
 const auth = require('./auth');
 const upload = require('./upload');
 const uploadProductImages = require('./uploadProductImages');
+const { приймати: приймитиФайлЧату } = require('./uploadChatFile');
 const authAdm = require('./authAdm')
 
 module.exports = {
@@ -11,5 +12,6 @@ module.exports = {
   auth,
   upload,
   uploadProductImages,
+  приймитиФайлЧату,
   authAdm
 };
