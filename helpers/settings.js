@@ -81,6 +81,11 @@ function toPlainSettings(settings) {
       review: settings.promAutoMessages?.review !== false,
       shippingDays: settings.promAutoMessages?.shippingDays ?? 2,
       reviewDelayDays: settings.promAutoMessages?.reviewDelayDays ?? 7,
+      // ⚠️ ТІЛЬКИ ЧИТАННЯ. Адмінка показує цю дату як підпис «працює для
+      // замовлень від …», але PUT її не приймає (див. updateShopSettings):
+      // зсунути момент старту назад означає відчинити шлюз в архів Prom, і
+      // робити це кліком у формі не можна.
+      startedAt: settings.promAutoMessages?.startedAt ?? null,
     },
     npSender: {
       counterpartyRef: settings.npSender?.counterpartyRef || '',
