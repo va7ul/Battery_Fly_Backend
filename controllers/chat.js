@@ -11,6 +11,7 @@
 const { ChatRoom } = require('../models/chatRoom');
 const { SentChatFile } = require('../models/sentChatFile');
 const { PromProduct } = require('../models/promProduct');
+const { Order } = require('../models/order');
 const {
   fetchChatMessages,
   fetchAttachment,
@@ -50,6 +51,37 @@ function toRoomPayload(doc) {
   };
 }
 
+// Чернетки автоповідомлень для покупців, чиї діалоги зараз на екрані.
+//
+// ⚠️ ОДИН запит по видимих кімнатах, а не по всій базі: список діалогів
+// гортають, і перевіряти всю чергу щоразу означало б платити за це на кожному
+// прогортуванні.
+//
+// ⚠️ Зв'язок через promClientId, бо кімната прив'язана до ПОКУПЦЯ, а не до
+// замовлення: у Prom діалог один на людину, скільки б замовлень вона не
+// зробила. Тому в одного покупця теоретично може чекати кілька чернеток —
+// беремо найсвіжішу, бо саме її менеджер і збирається надіслати.
+async function чернеткиПокупців(rooms) {
+  const клієнти = [...new Set(rooms.map(r => r.buyerClientId).filter(Boolean))];
+
+  if (клієнти.length === 0) {
+    return new Map();
+  }
+
+  const замовлення = await Order.find({
+    promClientId: { $in: клієнти },
+    $or: [
+      { 'autoMessages.requisites.status': 'pending' },
+      { 'autoMessages.confirmation.status': 'pending' },
+    ],
+  })
+    .select({ promClientId: 1, numberOfOrder: 1, createdAt: 1 })
+    .sort({ createdAt: 1 });
+
+  // Пізніші перезаписують ранніших — у Map лишається найсвіжіше замовлення.
+  return new Map(замовлення.map(з => [з.promClientId, з.numberOfOrder]));
+}
+
 // ── Список діалогів ──
 const getChatRooms = async (req, res) => {
   const { limit = ROOMS_PAGE, offset = 0, status, q } = req.query;
@@ -85,9 +117,17 @@ const getChatRooms = async (req, res) => {
     ChatRoom.countDocuments(filter),
   ]);
 
+  const чекають = await чернеткиПокупців(rooms);
+
   res.status(200).json({
     result: {
-      rooms: rooms.map(toRoomPayload),
+      rooms: rooms.map(doc => ({
+        ...toRoomPayload(doc),
+        // Номер замовлення, чернетка якого чекає менеджера, або ''. Саме
+        // номер, а не true: з рядка списку менеджер має одразу знати, куди
+        // йти, а діалог і замовлення — різні сторінки.
+        pendingMessageOrder: чекають.get(doc.buyerClientId) || '',
+      })),
       total,
       limit: скільки,
       offset: зсув,

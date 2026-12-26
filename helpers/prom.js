@@ -542,6 +542,13 @@ function buildOrderFromProm(promOrder) {
     promStatus,
     promPaymentStatus: (promOrder.payment_data && promOrder.payment_data.status) || null,
     promPaymentName: (promOrder.payment_option && promOrder.payment_option.name) || null,
+    // ⚠️ Id способу оплати — саме за ним вибирається автоповідомлення
+    // (helpers/promAutoMessages). Назва поруч лишається для показу людині.
+    promPaymentOptionId: (promOrder.payment_option && promOrder.payment_option.id) || null,
+    // Покупець у Prom. Ключ до його діалогу в чаті: дорівнює buyer_client_id
+    // кімнати. Нуль і null рівноцінні «не знаємо» — у чат за ними не пишемо.
+    promClientId:
+      Number(promOrder.client_id || (promOrder.client && promOrder.client.id)) || null,
 
     promCommission: parsePromCommission(promOrder.cpa_commission),
     promCommissionRefunded: Boolean(
@@ -844,6 +851,12 @@ const ОНОВЛЮВАНІ_ПОЛЯ = [
   'promRecipient',
   'promPaymentStatus',
   'promPaymentName',
+  // ⚠️ Обидва — у НЕ_ЗАТИРАТИ_ПОРОЖНІМ нижче. Вони визначають, яке
+  // автоповідомлення піде покупцеві і в чий діалог; прохід, де Prom віддав
+  // замовлення без payment_option (збій, часткова відповідь), не має права
+  // обнулити вже відоме.
+  'promPaymentOptionId',
+  'promClientId',
   'promCommission',
   'promCommissionRefunded',
   'promProducts',
@@ -878,7 +891,7 @@ const ОНОВЛЮВАНІ_ПОЛЯ = [
 // Тому правило: порожнє значення з Prom НЕ перезаписує непорожнє наше. Якщо
 // в Prom номер з'явиться (його виписали в кабінеті) — він приїде й запишеться
 // як звичайно.
-const НЕ_ЗАТИРАТИ_ПОРОЖНІМ = ['promDeclarationNumber'];
+const НЕ_ЗАТИРАТИ_ПОРОЖНІМ = ['promDeclarationNumber', 'promPaymentOptionId', 'promClientId'];
 
 function buildPromUpdate(promOrder) {
   const повний = buildOrderFromProm(promOrder);

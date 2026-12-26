@@ -8,13 +8,55 @@ const PLACEHOLDERS = [
   'orderNumber',
   'clientName',
   'amount',
+  // ⚠️ Синонім {amount}, а не нове значення. Сайтові шаблони власник уже
+  // написав під {amount}; автоповідомлення Prom описані в ТЗ через {sum}.
+  // Тримати два імені дешевше, ніж переписувати чужі шаблони або сперечатись
+  // із ТЗ — головне, щоб рахували вони одне й те саме.
+  'sum',
   'prepayment',
   'codAmount',
   'prepaymentPercent',
   'requisites',
   'ttn',
   'paymentPurpose',
+  // ── Лише для автоповідомлень Prom ──
+  'date',
+  'shippingDays',
+  'reviewUrl',
 ];
+
+// Магазин у Prom. Сталий — саме він стоїть у посиланні на відгук.
+const PROM_COMPANY_ID = '4153366';
+
+// Посилання на форму відгуку. order_id — номер замовлення В PROM, тобто наш
+// numberOfOrder для таких замовлень (він і є id Prom рядком).
+function buildReviewUrl(order = {}) {
+  const promId = order.promOrderId || order.numberOfOrder;
+
+  return promId
+    ? `https://prom.ua/ua/opinions/create/${PROM_COMPANY_ID}` +
+        `?order_id=${promId}&page_type=portal-link_from_cabinet`
+    : '';
+}
+
+// Дата замовлення по-людськи: 26.12.2026.
+//
+// ⚠️ Київський час, а не UTC. Замовлення, зроблене о 01:30 ночі, інакше
+// показувало б учорашню дату — і клієнт шукав би в банку платіж не за той день.
+function formatDate(value) {
+  const дата = value ? new Date(value) : null;
+
+  if (!дата || Number.isNaN(дата.getTime())) {
+    return '';
+  }
+
+  return new Intl.DateTimeFormat('uk-UA', {
+    timeZone: 'Europe/Kyiv',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  }).format(дата);
+}
 
 function formatAmount(value) {
   const amount = Number(value);
@@ -37,6 +79,13 @@ function buildValues(order = {}, settings = {}) {
     orderNumber,
     clientName,
     amount: formatAmount(together),
+    sum: formatAmount(together),
+    date: formatDate(order.createdAt),
+    shippingDays:
+      settings.promAutoMessages && settings.promAutoMessages.shippingDays
+        ? String(settings.promAutoMessages.shippingDays)
+        : '',
+    reviewUrl: buildReviewUrl(order),
     prepayment: hasPrepayment ? formatAmount(prepayment) : '',
     // Решта до сплати накладеним. Рахуємо лише коли передоплата справді є:
     // інакше «решта» дорівнювала б повній сумі й вводила б в оману.
@@ -104,5 +153,7 @@ function renderTemplate(templateText, order, settings) {
 
 module.exports = {
   PLACEHOLDERS,
+  PROM_COMPANY_ID,
+  buildReviewUrl,
   renderTemplate,
 };

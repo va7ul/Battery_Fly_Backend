@@ -143,6 +143,59 @@ async function sendChatMessage(roomIdent, body) {
   return data.message_id || null;
 }
 
+
+// ── Відкрити діалог за замовленням ─────────────────────────────────────────
+//
+// ⚠️ ЄДИНИЙ спосіб написати покупцеві, який ще не писав нам. Кімнату відкриває
+// покупець, і поки він цього не зробив, room_ident не існує — а створити його
+// окремою ручкою не можна: у розділі Chat немає нічого схожого на
+// create_room (перевірено десять варіантів шляху, усі 404). Натомість
+// send_order_context приймає НОМЕР ЗАМОВЛЕННЯ, сам відкриває діалог і
+// повертає його ident. Без цього автоповідомлення не дійшли б до половини
+// покупців: кімната є лише в 174 із 350 замовлень.
+//
+// ⚠️ multipart/form-data, а не JSON — на відміну від send_message. Так
+// описано в специфікації Prom, і так воно й поводиться.
+//
+// ⚠️ Текст тут обмежений 1000 символами (у send_message — 2000). Довгі
+// реквізити ФОП у це вікно можуть не влізти, тому хелпер автоповідомлень
+// шле таким діалогам короткий вступ, а повний текст — уже в кімнату.
+//
+// Повертає { roomIdent, messageId, contextMessageId }.
+async function sendChatOrderContext(promOrderId, body) {
+  const форма = new ФормаДаних();
+
+  форма.append('order_id', String(promOrderId));
+  форма.append('body', body);
+
+  const { data } = await promClient.post('/chat/send_order_context', форма, {
+    headers: {
+      Authorization: `Bearer ${getToken()}`,
+      Accept: 'application/json',
+    },
+    timeout: 30000,
+  });
+
+  // ⚠️ Поля лежать у КОРЕНІ відповіді, а не в data — так показує приклад
+  // успіху в специфікації Prom, і це розходиться з рештою чат-ручок.
+  // Тому читаємо з обох місць: якщо Prom вирівняє відповідь із рештою API,
+  // ця ручка не перестане працювати мовчки.
+  перевірити(data);
+
+  const тіло = (data && data.data) || {};
+
+  return {
+    roomIdent: тіло.room_ident || data.room_ident || '',
+    messageId: тіло.message_id || data.message_id || null,
+    contextMessageId: тіло.context_message_id || data.context_message_id || null,
+  };
+}
+
+// Межі тексту, які ставить Prom. Перевищення — відмова на боці Prom, тож
+// ріжемо самі й заздалегідь.
+const МЕЖА_ПОВІДОМЛЕННЯ = 2000;
+const МЕЖА_КОНТЕКСТУ = 1000;
+
 // ── Картка товару, про який питає покупець ──
 //
 // ⚠️ У повідомленні Prom дає ЛИШЕ номер товару й мініатюру 100×100 —
@@ -366,6 +419,9 @@ module.exports = {
   fetchAttachment,
   sendChatMessage,
   sendChatFile,
+  sendChatOrderContext,
+  МЕЖА_ПОВІДОМЛЕННЯ,
+  МЕЖА_КОНТЕКСТУ,
   нормалізуватиВкладення,
   normalizeMessage,
   toChatDateTime,

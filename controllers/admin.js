@@ -61,6 +61,17 @@ const {
 } = require('../helpers/parcels');
 const { позначитиВідправленим } = require('../helpers/shipping');
 const {
+  ТИП: ТИП_ПОВІДОМЛЕННЯ,
+  надіслати: надіслатиАвтоПовідомлення,
+} = require('../helpers/promAutoMessages');
+
+// Підписи типів для журналу — щоб у картці не стояло «requisites».
+const ПІДПИС_ПОВІДОМЛЕННЯ = {
+  requisites: 'реквізити на оплату',
+  confirmation: 'підтвердження замовлення',
+  review: 'прохання про відгук',
+};
+const {
   addActivity,
   addJournalEntry,
   logAuto,
@@ -1499,6 +1510,7 @@ const updateShopSettings = async (req, res) => {
     npDefaults,
     paymentMethods,
     chatTelegramEnabled,
+    promAutoMessages,
   } = req.body;
 
   // ⚠️ Магазин без жодного способу оплати не може прийняти замовлення взагалі.
@@ -1541,6 +1553,47 @@ const updateShopSettings = async (req, res) => {
     }
 
     settings.chatTelegramEnabled = chatTelegramEnabled;
+  }
+
+  // Автоповідомлення в чат Prom: три перемикачі й два строки.
+  //
+  // ⚠️ Числа перевіряються тут, а не лише в адмінці, з тієї самої причини, що
+  // й відсоток передоплати: нуль робочих днів у підтвердженні — це обіцянка
+  // клієнту, яку магазин точно не виконає, а нуль днів до прохання про відгук
+  // означав би лист у ту ж хвилину, коли людина забрала коробку.
+  if (promAutoMessages !== undefined) {
+    if (typeof promAutoMessages !== 'object' || promAutoMessages === null) {
+      throw HttpError(400, 'promAutoMessages має бути обʼєктом');
+    }
+
+    ['requisites', 'confirmation', 'review'].forEach(key => {
+      if (promAutoMessages[key] === undefined) {
+        return;
+      }
+
+      if (typeof promAutoMessages[key] !== 'boolean') {
+        throw HttpError(400, `promAutoMessages.${key} має бути true або false`);
+      }
+
+      settings.promAutoMessages[key] = promAutoMessages[key];
+    });
+
+    [
+      ['shippingDays', 1, 30, 'строк відправлення'],
+      ['reviewDelayDays', 1, 60, 'затримка прохання про відгук'],
+    ].forEach(([key, min, max, підпис]) => {
+      if (promAutoMessages[key] === undefined) {
+        return;
+      }
+
+      const значення = Number(promAutoMessages[key]);
+
+      if (!Number.isInteger(значення) || значення < min || значення > max) {
+        throw HttpError(400, `${підпис}: ціле число від ${min} до ${max}`);
+      }
+
+      settings.promAutoMessages[key] = значення;
+    });
   }
 
   if (prepaymentPercent !== undefined) {
@@ -2619,6 +2672,111 @@ const createOrderParcel = async (req, res) => {
   });
 };
 
+// ── Автоповідомлення в чат Prom ────────────────────────────────────────────
+//
+// Чернетку готує крон (jobs/promAutoMessagesJob), а надсилає людина — ці дві
+// ручки і є тією людиною.
+
+// Спільна частина обох ручок: знайти замовлення Prom і перевірити тип.
+async function взятиЗамовленняДляПовідомлення(req) {
+  const { token } = req.user;
+  const admin = await Admin.findOne({ token });
+
+  if (!admin) {
+    throw HttpError(404, 'Not Found');
+  }
+
+  const order = await Order.findOne({ numberOfOrder: req.params.numberOfOrder });
+
+  if (!order) {
+    throw HttpError(404, 'Замовлення не знайдено');
+  }
+
+  // ⚠️ Писати ми вміємо лише в чат Prom. Для сайтового замовлення така кнопка
+  // не має з'являтись узагалі, але ручка мусить відмовити самостійно: адмінка
+  // живе окремим деплоєм і може відставати від бека.
+  if (order.source !== PROM_SOURCE) {
+    throw HttpError(400, 'Автоповідомлення працюють лише для замовлень із Prom');
+  }
+
+  const тип = String(req.body.type || '');
+
+  if (!Object.values(ТИП_ПОВІДОМЛЕННЯ).includes(тип)) {
+    throw HttpError(400, 'Невідомий тип повідомлення');
+  }
+
+  return { order, тип };
+}
+
+// Зберегти відредагований менеджером текст, не надсилаючи.
+const saveAutoMessage = async (req, res) => {
+  const { order, тип } = await взятиЗамовленняДляПовідомлення(req);
+  const стан = (order.autoMessages && order.autoMessages[тип]) || {};
+
+  if (стан.status === 'sent') {
+    throw HttpError(400, 'Це повідомлення вже надіслано — змінити його не можна');
+  }
+
+  const текст = String(req.body.text || '').trim();
+
+  if (!текст) {
+    throw HttpError(400, 'Текст порожній');
+  }
+
+  await Order.updateOne(
+    { _id: order._id },
+    {
+      $set: {
+        [`autoMessages.${тип}.text`]: текст,
+        // ⚠️ Прапорець правки потрібен крону: відредаговану чернетку він
+        // більше не перемальовує з шаблону, навіть якщо шаблон змінився.
+        [`autoMessages.${тип}.edited`]: true,
+        [`autoMessages.${тип}.status`]: 'pending',
+      },
+    }
+  );
+
+  const оновлене = await Order.findById(order._id);
+
+  res.status(200).json({ result: { autoMessages: оновлене.autoMessages } });
+};
+
+// Надіслати чернетку в чат Prom.
+const sendAutoMessage = async (req, res) => {
+  const { order, тип } = await взятиЗамовленняДляПовідомлення(req);
+  const текст = String(req.body.text || '').trim();
+
+  try {
+    const наслідок = await надіслатиАвтоПовідомлення(order, тип, { текст });
+
+    if (наслідок.вже) {
+      throw HttpError(400, 'Це повідомлення вже надіслано');
+    }
+  } catch (error) {
+    if (error.status) {
+      throw error;
+    }
+
+    // ⚠️ Текст від Prom показуємо менеджеру, а не ховаємо за «сталася
+    // помилка»: там або «Order not found», або межа довжини — і в обох
+    // випадках зрозуміло, що робити далі.
+    console.error(
+      `[авто-чат] №${order.numberOfOrder}: не надіслано «${тип}»: ${error.message}`
+    );
+    throw HttpError(502, `Prom не прийняв повідомлення: ${error.message}`);
+  }
+
+  const оновлене = await Order.findById(order._id);
+
+  await logJournal(
+    order._id,
+    'chat',
+    `Надіслано в чат Prom: ${ПІДПИС_ПОВІДОМЛЕННЯ[тип] || тип}`
+  );
+
+  res.status(200).json({ result: { autoMessages: оновлене.autoMessages } });
+};
+
 // Повнота відправлення — скільки товарів розподілено по посилках.
 const getOrderFulfillment = async (req, res) => {
   const { token } = req.user;
@@ -3095,7 +3253,7 @@ const getCounters = async (req, res) => {
     throw HttpError(404, 'Not Found');
   }
 
-  const [orders, print3d, feedback, reminders] = await Promise.all([
+  const [orders, print3d, feedback, reminders, pendingMessages] = await Promise.all([
     Order.countDocuments(UNVIEWED),
     Print3dOrder.countDocuments(UNVIEWED),
     FeedBack.countDocuments(UNVIEWED),
@@ -3105,10 +3263,22 @@ const getCounters = async (req, res) => {
     // переніс дату. Тому для нього немає markViewed і його не можна віднімати
     // локально — тільки перечитувати.
     Contact.countDocuments({ nextContactDate: { $ne: null, $lte: new Date() } }),
+    // ⚠️ Теж обчислюваний стан, як і нагадування: чернетка зникає з черги
+    // лише тоді, коли менеджер її справді надіслав. Віднімати локально в
+    // адмінці його не можна — тільки перечитувати.
+    //
+    // ⚠️ $or по двох типах, а не один запит по 'pending': реквізити й
+    // підтвердження — різні поля, і замовлення може мати рівно одне з них.
+    Order.countDocuments({
+      $or: [
+        { 'autoMessages.requisites.status': 'pending' },
+        { 'autoMessages.confirmation.status': 'pending' },
+      ],
+    }),
   ]);
 
   res.status(200).json({
-    result: { orders, print3d, feedback, reminders },
+    result: { orders, print3d, feedback, reminders, pendingMessages },
   });
 };
 
@@ -3256,6 +3426,8 @@ module.exports = {
   createOrderParcel: ctrlWrapper(createOrderParcel),
   getOrderFulfillment: ctrlWrapper(getOrderFulfillment),
   resetOrderParcel: ctrlWrapper(resetOrderParcel),
+  saveAutoMessage: ctrlWrapper(saveAutoMessage),
+  sendAutoMessage: ctrlWrapper(sendAutoMessage),
   getContacts: ctrlWrapper(getContacts),
   getContactById: ctrlWrapper(getContactById),
   createContact: ctrlWrapper(createContact),
