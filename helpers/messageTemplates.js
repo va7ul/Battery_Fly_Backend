@@ -131,6 +131,59 @@ const DEFAULT_TEMPLATES = {
   monopay_parts_cancelled: CANCELLED_TEXT,
 };
 
+// ── Автоповідомлення в чат Prom ────────────────────────────────────────────
+//
+// Живуть у тій самій Map `settings.messageTemplates`, що й шаблони сайтових
+// замовлень, і правляться в тому самому розділі «Повідомлення».
+//
+// ⚠️ Окремий префікс `prom_`, а не продовження матриці «оплата_статус».
+// Прив'язка тут зовсім інша: ці три тексти залежать не від статусу, а від
+// ПОДІЇ (замовлення приїхало, посилку вручили сім днів тому), і спроба
+// втиснути їх у ту саму сітку дала б шаблони, які ніколи не спрацюють.
+const PROM_TEMPLATE = {
+  REQUISITES: 'prom_requisites',
+  CONFIRMATION: 'prom_confirmation',
+  REVIEW: 'prom_review',
+};
+
+const PROM_TEMPLATE_LABELS = {
+  [PROM_TEMPLATE.REQUISITES]: 'Реквізити на оплату (оплата на рахунок)',
+  [PROM_TEMPLATE.CONFIRMATION]: 'Підтвердження замовлення (решта способів оплати)',
+  [PROM_TEMPLATE.REVIEW]: 'Прохання про відгук (через 7 днів після вручення)',
+};
+
+const PROM_TEMPLATE_HINTS = {
+  [PROM_TEMPLATE.REQUISITES]:
+    'Готується автоматично, надсилає менеджер. {requisites} підставляється з поля вище',
+  [PROM_TEMPLATE.CONFIRMATION]: 'Готується автоматично, надсилає менеджер',
+  [PROM_TEMPLATE.REVIEW]: 'Надсилається саме, без підтвердження',
+};
+
+// ⚠️ Дефолт реквізитів — це ОБГОРТКА навколо {requisites}, а не другий текст
+// із реквізитами всередині. Банківські дані залишаються в одному місці
+// (Налаштування → Реквізити для оплати), інакше при зміні банку власник
+// виправив би їх в одному місці й забув у другому — а в чат пішов би старий
+// рахунок.
+const DEFAULT_PROM_TEMPLATES = {
+  [PROM_TEMPLATE.REQUISITES]:
+    'Вітаю! Дякуємо за замовлення №{orderNumber} від {date} на суму {sum} грн.\n' +
+    'Реквізити для оплати:\n' +
+    '{requisites}\n' +
+    'Призначення платежу: {paymentPurpose}\n' +
+    'Після оплати надішліть, будь ласка, підтвердження — і ми одразу візьмемо замовлення в роботу.',
+
+  [PROM_TEMPLATE.CONFIRMATION]:
+    'Вітаю! Дякуємо за замовлення №{orderNumber} на суму {sum} грн. ' +
+    'Ми вже взяли його в роботу і відправимо Новою поштою протягом {shippingDays} робочих днів. ' +
+    'Щойно відправимо — надішлемо номер ТТН для відстеження. ' +
+    'Якщо виникли питання — пишіть, ми на зв\'язку.',
+
+  [PROM_TEMPLATE.REVIEW]:
+    'Вітаю! Дякуємо, що обрали BatteryFly. Сподіваємось, замовленням №{orderNumber} ви ' +
+    'задоволені й усе працює чудово. Будемо вдячні за короткий відгук — це допомагає нам ' +
+    'і майбутнім покупцям: {reviewUrl} Дякуємо, що ви з нами!',
+};
+
 module.exports = {
   PAYMENT_SLUG,
   STATUS_SLUG,
@@ -138,6 +191,10 @@ module.exports = {
   PAYMENT_LABELS,
   STATUS_LABELS,
   DEFAULT_TEMPLATES,
+  PROM_TEMPLATE,
+  PROM_TEMPLATE_LABELS,
+  PROM_TEMPLATE_HINTS,
+  DEFAULT_PROM_TEMPLATES,
   getPaymentSlug,
   getStatusSlug,
   getTemplateKey,

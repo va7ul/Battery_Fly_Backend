@@ -95,6 +95,14 @@ router.get('/orders/:numberOfOrder/fulfillment', authAdm, ctrl.getOrderFulfillme
 router.post('/orders/:numberOfOrder/parcels', authAdm, ctrl.createOrderParcel);
 router.post('/orders/:numberOfOrder/parcels/:parcelId/reset', authAdm, ctrl.resetOrderParcel);
 
+// Автоповідомлення в чат Prom: чернетку готує крон, надсилає менеджер.
+//
+// ⚠️ Тип приходить у тілі, а не в шляху: типів три, а дії дві, і шлях на
+// кшталт /auto-message/requisites/send розрісся б на шість маршрутів, які
+// роблять те саме.
+router.patch('/orders/:numberOfOrder/auto-message', authAdm, ctrl.saveAutoMessage);
+router.post('/orders/:numberOfOrder/auto-message/send', authAdm, ctrl.sendAutoMessage);
+
 // ─── Клієнти CRM ────────────────────────────────────────────────────────────
 // Не плутати з /users: там акаунти на сайті, тут — усі, хто замовляв.
 router.get('/contacts', authAdm, ctrl.getContacts);

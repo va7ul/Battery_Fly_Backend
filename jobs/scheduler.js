@@ -3,6 +3,7 @@ const cron = require('node-cron');
 const { runNpTracking } = require('./npTrackingJob');
 const { runPromImport } = require('./promImportJob');
 const { runPromChatSync } = require('./promChatJob');
+const { runPromAutoMessages } = require('./promAutoMessagesJob');
 
 // Щогодини з 7:00 до 21:00 за Києвом.
 //
@@ -36,6 +37,19 @@ const РОЗКЛАД_PROM = '*/10 * * * *';
 // повідомлень, а частіше трьох хвилин немає сенсу: швидше за це менеджер
 // однаково не відповідає.
 const РОЗКЛАД_CHAT = '*/3 * * * *';
+
+// Автоповідомлення — кожні п'ять хвилин, але ТІЛЬКИ вдень (9:00–20:00 Київ).
+//
+// ⚠️ Нічна тиша тут обов'язкова, на відміну від імпорту. Імпорт нікого не
+// турбує — він лише читає; цей прохід НАДСИЛАЄ покупцеві повідомлення, і
+// прохання про відгук о третій ночі — найкращий спосіб отримати замість
+// відгуку скаргу. Чернетки вночі теж готувати нема сенсу: менеджер побачить
+// їх уранці, а підготовлені о 2:00 реквізити до ранку ще й застаріють.
+//
+// ⚠️ П'ять хвилин, а не година: покупець, який щойно оформив замовлення з
+// оплатою на рахунок, чекає реквізити зараз. Прохід дешевий — один запит до
+// бази, у Prom без потреби не ходить.
+const РОЗКЛАД_AUTO_MESSAGES = '*/5 9-20 * * *';
 
 const ЧАСОВИЙ_ПОЯС = 'Europe/Kyiv';
 
@@ -78,7 +92,19 @@ function startScheduler() {
     npTracking: зареєструвати('трекінг Нової Пошти', РОЗКЛАД, runNpTracking),
     promImport: зареєструвати('імпорт із Prom', РОЗКЛАД_PROM, runPromImport),
     promChat: зареєструвати('чат Prom', РОЗКЛАД_CHAT, runPromChatSync),
+    promAutoMessages: зареєструвати(
+      'автоповідомлення Prom',
+      РОЗКЛАД_AUTO_MESSAGES,
+      runPromAutoMessages
+    ),
   };
 }
 
-module.exports = { startScheduler, РОЗКЛАД, РОЗКЛАД_PROM, РОЗКЛАД_CHAT, ЧАСОВИЙ_ПОЯС };
+module.exports = {
+  startScheduler,
+  РОЗКЛАД,
+  РОЗКЛАД_PROM,
+  РОЗКЛАД_CHAT,
+  РОЗКЛАД_AUTO_MESSAGES,
+  ЧАСОВИЙ_ПОЯС,
+};
